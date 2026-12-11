@@ -66,9 +66,11 @@ impl AgentAdapter for AntigravityAdapter {
 
     fn matches_process(&self, comm: &str, cmdline: &str) -> bool {
         comm == "agy"
+            || comm.starts_with("agy.")
             || comm.starts_with("antigravity")
             || cmdline.contains("/agy ")
             || cmdline.ends_with("/agy")
+            || cmdline.contains("/agy.")
             || cmdline.contains("antigravity-cli")
     }
 

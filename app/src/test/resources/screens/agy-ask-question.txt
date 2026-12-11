@@ -1,0 +1,14 @@
+# Captured from Antigravity CLI 1.5.29 at 48x32
+? Do you prefer Python or Rust?
+
+Question
+────────────────────────────────────────────────
+
+Question 1/1: Do you prefer Python or Rust?
+
+> 1. Python
+  2. Rust
+  3. Write-in...
+
+  ↑/↓ Navigate · enter Select · esc Skip
+esc to cancel        plan · Gemini 4 Neon · high

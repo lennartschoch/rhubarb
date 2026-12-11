@@ -1,0 +1,15 @@
+# Captured from Antigravity CLI 1.5.29 at 44x32
+Accessing workspace:
+
+/tmp/agy-perm2
+
+Do you trust the contents of this project?
+
+Antigravity CLI requires permission to read,
+edit, and execute files here.
+
+> Yes, I trust this folder
+  No, exit
+
+  ↑/↓ Navigate · enter Confirm
+                        Gemini 4 Neon · high

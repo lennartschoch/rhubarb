@@ -23,35 +23,60 @@ object PromptAnswers {
     /** When each pane's current menu was first seen, keyed by block and question. */
     private val firstSeen = ConcurrentHashMap<String, Long>()
 
-    suspend fun read(h: RexHub, sid: String, blockId: String): ClaudeScreen? = try {
-        ClaudeScreenReader.read(h.screenTail(sid, blockId)).also { s ->
+    suspend fun read(h: RexHub, sid: String, blockId: String, profile: AgentProfile? = null): ClaudeScreen? = try {
+        val lines = h.screenTail(sid, blockId)
+        val screen = profile?.read?.invoke(lines) ?: ClaudeScreenReader.read(lines)
+        screen.also { s ->
             s.prompt?.let { firstSeen.putIfAbsent(blockId + "\u0000" + it.question, SystemClock.elapsedRealtime()) }
         }
     } catch (e: Exception) { null }
 
     /** Read until a menu shows (an agent may report "blocked" just before drawing it), up to [timeoutMs]. */
-    suspend fun awaitPrompt(h: RexHub, sid: String, blockId: String, timeoutMs: Long = 4_000): MenuPrompt? =
+    suspend fun awaitPrompt(h: RexHub, sid: String, blockId: String, timeoutMs: Long = 4_000, profile: AgentProfile? = null): MenuPrompt? =
         withTimeoutOrNull(timeoutMs) {
             while (true) {
-                read(h, sid, blockId)?.prompt?.let { return@withTimeoutOrNull it }
-                delay(700)
+                read(h, sid, blockId, profile)?.prompt?.let { return@withTimeoutOrNull it }
+                delay(500)
             }
             @Suppress("UNREACHABLE_CODE") null
         }
 
     /** Press option [number] of [asked], if the pane still shows that same menu. */
-    suspend fun answer(h: RexHub, sid: String, blockId: String, asked: MenuPrompt, number: Int): Result {
+    suspend fun answer(
+        h: RexHub,
+        sid: String,
+        blockId: String,
+        asked: MenuPrompt,
+        number: Int,
+        profile: AgentProfile? = null,
+    ): Result {
         if (!answering.add(blockId)) return Result.BUSY
         try {
-            val now = read(h, sid, blockId) ?: return Result.UNREACHABLE
-            val cur = now.prompt?.takeIf { it.sameAs(asked) } ?: return Result.CHANGED
+            val now = read(h, sid, blockId, profile) ?: return Result.UNREACHABLE
+            val cur = now.prompt?.takeIf { it.matchesSidecar(asked) } ?: return Result.CHANGED
             if (cur.answers.none { it.number == number }) return Result.CHANGED
             val seen = firstSeen[blockId + "\u0000" + cur.question] ?: SystemClock.elapsedRealtime()
-            val wait = seen + ARM_MS - SystemClock.elapsedRealtime()
+            val armMs = if (profile == null || profile === AgentProfiles.claude) ARM_MS else 150L
+            val wait = seen + armMs - SystemClock.elapsedRealtime()
             if (wait > 0) delay(wait)
-            try { h.write(sid, blockId, number.toString()) } catch (e: Exception) { return Result.UNREACHABLE }
+            try {
+                if (cur.numbered) {
+                    h.write(sid, blockId, number.toString())
+                } else {
+                    val curIdx = cur.options.indexOfFirst { it.selected }.coerceAtLeast(0)
+                    val targetIdx = cur.options.indexOfFirst { it.number == number }
+                    if (targetIdx < 0) return Result.CHANGED
+                    val delta = targetIdx - curIdx
+                    val arrow = if (delta >= 0) "\u001b[B" else "\u001b[A"
+                    repeat(kotlin.math.abs(delta)) {
+                        h.write(sid, blockId, arrow)
+                        delay(45)
+                    }
+                    h.write(sid, blockId, "\r")
+                }
+            } catch (e: Exception) { return Result.UNREACHABLE }
             val gone = withTimeoutOrNull(CONFIRM_MS) {
-                do { delay(400); val after = read(h, sid, blockId) } while (after == null || after.prompt?.sameAs(asked) == true)
+                do { delay(350); val after = read(h, sid, blockId, profile) } while (after == null || after.prompt?.sameAs(cur) == true)
                 true
             }
             if (gone == true) firstSeen.remove(blockId + "\u0000" + cur.question)

@@ -64,7 +64,7 @@ class AgentProfilesTest {
     }
 
     @Test fun profilesByProgramName() {
-        for (n in listOf("Claude Code", "Codex", "OpenCode", "Copilot CLI", "Gemini CLI")) assertNotNull(n, AgentProfiles.forProgram(n))
+        for (n in listOf("Claude Code", "Antigravity", "Pi", "Codex", "OpenCode", "Copilot CLI", "Gemini CLI")) assertNotNull(n, AgentProfiles.forProgram(n))
         assertNull(AgentProfiles.forProgram("zsh"))
     }
 }

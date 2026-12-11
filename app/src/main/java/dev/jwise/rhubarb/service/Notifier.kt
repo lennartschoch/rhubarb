@@ -262,9 +262,10 @@ class Notifier(private val ctx: Context) {
                             .setAutoCancel(true)
                         b.addAction(replyAction(sessionId, blockId))
                         post(notifId(blockId, 1), b)
-                        // Claude Code: read its menu off the screen and offer the options as buttons.
-                        // Claude Code and Codex: read the menu off the screen and offer its options.
-                        if ((who.contains("claude", ignoreCase = true) || who.contains("codex", ignoreCase = true)) && app.settings.answerButtons.value.value) {
+                        // Claude Code, Codex, Antigravity, Pi: read the menu off the screen and offer its options.
+                        if ((who.contains("claude", ignoreCase = true) || who.contains("codex", ignoreCase = true) ||
+                                who.contains("antigravity", ignoreCase = true) || who.contains("agy", ignoreCase = true) ||
+                                who.contains("pi", ignoreCase = true)) && app.settings.answerButtons.value.value) {
                             app.scope.launch {
                                 val p = PromptAnswers.awaitPrompt(hub, sessionId, blockId) ?: return@launch
                                 if (lastState[key] != "blocked") return@launch

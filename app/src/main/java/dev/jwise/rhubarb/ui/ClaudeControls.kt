@@ -46,14 +46,15 @@ fun AnswerCard(p: MenuPrompt, busy: Boolean, onAnswer: (MenuOption) -> Unit) {
     Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = MaterialTheme.shapes.large,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            // The command it asks about ("$ npm test"), else the last line of context.
-            val about = (p.context.firstOrNull { it.startsWith("$ ") } ?: p.context.lastOrNull())?.takeIf { p.permission }
-            if (about != null) Text(about, style = MaterialTheme.typography.labelMedium, maxLines = 2, overflow = TextOverflow.Ellipsis,
+            // The command or target it asks about ("$ npm test", or lines after "Requesting permission for:").
+            val about = p.permissionSummary
+            if (about != null) Text(about, style = MaterialTheme.typography.labelMedium, maxLines = 3, overflow = TextOverflow.Ellipsis,
                 color = MaterialTheme.colorScheme.onSecondaryContainer)
             Text(p.question ?: "The agent is asking", style = MaterialTheme.typography.titleSmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
             p.answers.forEach { o ->
                 val content: @Composable () -> Unit = {
-                    Text("${o.number}. ${o.label}", maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth())
+                    val text = if (p.numbered) "${o.number}. ${o.label}" else o.label
+                    Text(text, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth())
                 }
                 if (o.selected) androidx.compose.material3.Button(onClick = { onAnswer(o) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { content() }
                 else OutlinedButton(onClick = { onAnswer(o) }, enabled = !busy, modifier = Modifier.fillMaxWidth(),

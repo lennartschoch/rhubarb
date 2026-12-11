@@ -217,8 +217,9 @@ fun HomeScreen(onOpen: (String, String) -> Unit, onSettings: () -> Unit, onAddSe
     LaunchedEffect(waitingKey, answerOn, boardOn, hub) {
         val h = hub
         if (!answerOn || !boardOn || h == null) { prompts = emptyMap(); return@LaunchedEffect }
-        prompts = attention.filter { programOf(live[it.blockId]).name in setOf("Claude Code", "Codex") }.mapNotNull { p ->
-            dev.jwise.rhubarb.agent.PromptAnswers.awaitPrompt(h, p.sessionId, p.blockId, 3_000)?.let { p.blockId to it }
+        prompts = attention.filter { programOf(live[it.blockId]).name in setOf("Claude Code", "Codex", "Antigravity", "Pi") }.mapNotNull { p ->
+            val profile = dev.jwise.rhubarb.agent.AgentProfiles.forProgram(programOf(live[p.blockId]).name)
+            dev.jwise.rhubarb.agent.PromptAnswers.awaitPrompt(h, p.sessionId, p.blockId, 3_000, profile)?.let { p.blockId to it }
         }.toMap()
     }
     var answeringIn by remember { mutableStateOf<String?>(null) }
@@ -226,7 +227,8 @@ fun HomeScreen(onOpen: (String, String) -> Unit, onSettings: () -> Unit, onAddSe
         val h = hub ?: return
         answeringIn = p.blockId
         scope.launch {
-            val r = dev.jwise.rhubarb.agent.PromptAnswers.answer(h, p.sessionId, p.blockId, mp, o.number)
+            val profile = dev.jwise.rhubarb.agent.AgentProfiles.forProgram(programOf(live[p.blockId]).name)
+            val r = dev.jwise.rhubarb.agent.PromptAnswers.answer(h, p.sessionId, p.blockId, mp, o.number, profile)
             answeringIn = null
             when (r) {
                 dev.jwise.rhubarb.agent.PromptAnswers.Result.ANSWERED -> prompts = prompts - p.blockId
@@ -841,10 +843,10 @@ private fun BoardCard(
                 else androidx.compose.material3.LinearProgressIndicator(progress = { pct / 100f }, modifier = Modifier.fillMaxWidth())
             }
             if (prompt != null && prompt.answers.isNotEmpty()) {
-                prompt.context.lastOrNull()?.takeIf { prompt.permission }?.let {
-                    Text(it, style = MaterialTheme.typography.labelMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                prompt.permissionSummary?.let {
+                    Text(it, style = MaterialTheme.typography.labelMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 }
-                Text(prompt.question ?: "Claude Code is asking", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                Text(prompt.question ?: "${prog.name} is asking", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                 prompt.answers.forEach { o ->
                     // The card's own text colour, so the buttons read on any tonal container.
                     val onCard = androidx.compose.material3.contentColorFor(container)
@@ -853,7 +855,8 @@ private fun BoardCard(
                         colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(contentColor = onCard),
                         border = androidx.compose.foundation.BorderStroke(1.dp, onCard.copy(alpha = 0.5f)),
                     ) {
-                        Text("${o.number}. ${o.label}", maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth())
+                        val label = if (prompt.numbered) "${o.number}. ${o.label}" else o.label
+                        Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth())
                     }
                 }
             }

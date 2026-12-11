@@ -138,7 +138,7 @@ fun programOf(l: BlockLive?): Program {
     return when {
         has("claude-code", "claude") -> Program("Claude Code", Sym.AutoAwesome, agent = true,
             drawable = R.drawable.ic_claude, brandColor = Color(0xFFD97757))
-        has("agy", "antigravity", "antigravity-cli") -> Program("Antigravity", Sym.AutoAwesome, agent = true,
+        has("agy", "antigravity", "antigravity-cli") || name.startsWith("agy.") || path.contains("/agy.") -> Program("Antigravity", Sym.AutoAwesome, agent = true,
             glyph = "✦", brandColor = Color(0xFF4F46E5))
         has("pi", "pi-coding-agent") -> Program("Pi", Sym.SmartToy, agent = true, glyph = "π", brandColor = Color(0xFF0F766E))
         has("gemini") -> brand("Gemini CLI", R.drawable.ic_gemini, Color(0xFF8E75B2))

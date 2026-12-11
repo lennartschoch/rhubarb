@@ -99,15 +99,35 @@ object AgentProfiles {
         read = { lines -> ClaudeScreen(working = working(lines)) },
     )
 
+    // Footer: "? for shortcuts   accept-edits · Gemini 4 Neon · high"
+    // or "esc to cancel          plan · Gemini 4 Neon · high"
+    // or "esc to cancel                 Gemini 4 Neon · high"
+    private val agyFooterChunk = Regex("""^(?:(accept-edits|auto|plan)\s*·\s*)?([A-Za-z0-9][A-Za-z0-9 ._-]*?)\s*·\s*(none|low|medium|high|xhigh|max)$""", RegexOption.IGNORE_CASE)
+    private val agyModeOnly = Regex("""^(accept-edits|auto|plan)$""", RegexOption.IGNORE_CASE)
+    private val agySpinner = Regex("""[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]\s+\S""")
+    private val multiSpace = Regex("""\s{2,}""")
     val antigravity = AgentProfile(
         program = "Antigravity",
         modelCommand = "/model",
         commands = listOf("/plan", "/compact", "/grill-me", "/boost", "/clear"),
         confirm = setOf("/clear"),
         read = { lines ->
+            val prompt = ClaudeScreenReader.readMenuOf(lines)
+            val bottom = lines.dropLastWhile { it.isBlank() }.takeLast(4)
+            val rightChunks = bottom.mapNotNull { it.trim().takeIf { t -> t.isNotEmpty() }?.split(multiSpace)?.lastOrNull() }
+            val fm = rightChunks.lastNotNullOfOrNull { agyFooterChunk.find(it) }
+            val mode = fm?.groupValues?.get(1)?.takeIf { it.isNotEmpty() }?.lowercase()
+                ?: rightChunks.lastNotNullOfOrNull { agyModeOnly.find(it)?.groupValues?.get(1) }?.lowercase()
+                ?: if (fm != null || bottom.any { it.contains("? for shortcuts") }) "default" else null
+            val model = fm?.groupValues?.get(2)?.trim()?.takeIf { it.isNotEmpty() }
+            val effort = fm?.groupValues?.get(3)?.lowercase()
+            val busy = prompt == null && (working(lines) || lines.takeLast(8).any { agySpinner.containsMatchIn(it) })
             ClaudeScreen(
-                prompt = ClaudeScreenReader.readMenuOf(lines),
-                working = working(lines),
+                prompt = prompt,
+                mode = mode,
+                effort = effort,
+                working = busy,
+                model = model,
             )
         },
     )

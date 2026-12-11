@@ -340,16 +340,16 @@ fun TerminalScreen(sessionId: String, blockId: String, onBack: () -> Unit) {
     val stripOn by app.settings.claudeBar.value.collectAsState()
     var claude by remember { mutableStateOf<dev.jwise.rhubarb.agent.ClaudeScreen?>(null) }
     var readTick by remember { mutableStateOf(0) }
-    LaunchedEffect(agentProfile) {
+    LaunchedEffect(bl?.top?.state, bl?.top?.updatedAt) { readTick++ }
+    LaunchedEffect(agentProfile, h) {
         val profile = agentProfile ?: run { claude = null; return@LaunchedEffect }
         var seenRx = -1L; var seenTick = -1; var last = 0L
         while (true) {
             val now = System.currentTimeMillis()
-            if (app.foreground && (rx != seenRx || readTick != seenTick || now - last > 5000)) {
+            val waitingForPrompt = h.live.value[blockId]?.top?.state == "blocked" && claude?.prompt == null
+            if (app.foreground && (rx != seenRx || readTick != seenTick || waitingForPrompt || now - last > 5000)) {
                 seenRx = rx; seenTick = readTick; last = now
-                if (profile === dev.jwise.rhubarb.agent.AgentProfiles.claude)
-                    dev.jwise.rhubarb.agent.PromptAnswers.read(h, sessionId, blockId)?.let { claude = it }
-                else runCatching { profile.read(h.screenTail(sessionId, blockId)) }.getOrNull()?.let { claude = it }
+                dev.jwise.rhubarb.agent.PromptAnswers.read(h, sessionId, blockId, profile)?.let { claude = it }
             }
             delay(450)
         }
@@ -358,7 +358,7 @@ fun TerminalScreen(sessionId: String, blockId: String, onBack: () -> Unit) {
     fun answer(p: dev.jwise.rhubarb.agent.MenuPrompt, o: dev.jwise.rhubarb.agent.MenuOption) {
         answering = true
         scope.launch {
-            val r = dev.jwise.rhubarb.agent.PromptAnswers.answer(h, sessionId, blockId, p, o.number)
+            val r = dev.jwise.rhubarb.agent.PromptAnswers.answer(h, sessionId, blockId, p, o.number, agentProfile)
             answering = false; readTick++
             when (r) {
                 dev.jwise.rhubarb.agent.PromptAnswers.Result.CHANGED -> "Nothing pressed: the question changed"
@@ -596,7 +596,8 @@ fun TerminalScreen(sessionId: String, blockId: String, onBack: () -> Unit) {
                 } else {
                     AndroidView(factory = { webView }, modifier = Modifier.fillMaxSize())
                 }
-                val isWorking = claude?.working == true || bl?.top?.state == "working" || sidecarMeta.state == "working"
+                val activePrompt = claude?.prompt ?: sidecarPrompt
+                val isWorking = activePrompt == null && (claude?.working == true || bl?.top?.state == "working" || sidecarMeta.state == "working")
                 if (showChat) ChatView(chatItems, chatStatus, isWorking, termBg, termFg, Modifier.fillMaxSize(),
                     anchor = follower?.anchor, onAnchor = { follower?.anchor = it })
                 // Invisible owner of the soft keyboard; tapping the terminal focuses it.

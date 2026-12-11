@@ -533,7 +533,8 @@ class RexHub(
      * a one-byte format call gives the total length, then blob_read fetches only the end.
      */
     suspend fun screenTail(sid: String, blockId: String, rows: Int? = null): List<String> {
-        val n = rows ?: control.blockCall(sid, blockId, "$TERMINAL.size")?.jsonObject?.get("rows")?.jsonPrimitive?.intOrNull ?: 50
+        val n = (rows ?: control.blockCall(sid, blockId, "$TERMINAL.size")?.jsonObject?.get("rows")?.jsonPrimitive?.intOrNull ?: 50)
+            .coerceAtLeast(40)
         val first = control.blockCall(sid, blockId, "$TERMINAL.format", buildJsonObject {
             put("format", "text"); put("trim", true); put("max_bytes", 1)
         })!!.jsonObject

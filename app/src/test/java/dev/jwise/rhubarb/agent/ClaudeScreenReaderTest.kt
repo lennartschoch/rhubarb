@@ -104,4 +104,110 @@ class ClaudeScreenReaderTest {
         assertTrue(a.sameAs(a.copy(context = emptyList())))
         assertFalse(a.sameAs(screen("claude-permission-write").prompt!!))
     }
+
+    @Test fun antigravityNarrowBashPermissionWithColumnZeroWrapping() {
+        val lines = javaClass.classLoader!!.getResource("screens/agy-permission-bash-narrow.txt")!!.readText().lines()
+        val s = AgentProfiles.antigravity.read(lines)
+        val p = s.prompt!!
+        assertEquals("Run this command?", p.question)
+        assertTrue(p.permission)
+        assertTrue(p.numbered)
+        assertEquals(listOf(1, 2, 3, 4), p.options.map { it.number })
+        assertEquals("Yes, run command", p.options[0].label)
+        assertTrue(p.options[0].selected)
+        assertEquals("Yes, and always allow in this conversation for commands that start with 'ls'", p.options[1].label)
+        assertEquals("Yes, and always allow for commands that start with 'ls' (Persist to settings.json)", p.options[2].label)
+        assertEquals("No, cancel", p.options[3].label)
+        assertEquals("ls -la /tmp/does-not-matter-long-command-name", p.permissionSummary)
+        assertEquals(4, p.answers.size)
+        assertFalse("Prompting should not report working=true", s.working)
+        assertEquals("default", s.mode)
+        assertEquals("Gemini 4 Neon", s.model)
+        assertEquals("high", s.effort)
+    }
+
+    @Test fun antigravityWideBashPermission() {
+        val lines = javaClass.classLoader!!.getResource("screens/agy-permission-bash-wide.txt")!!.readText().lines()
+        val s = AgentProfiles.antigravity.read(lines)
+        val p = s.prompt!!
+        assertEquals("Run this command?", p.question)
+        assertTrue(p.permission)
+        assertEquals("echo hi-from-probe", p.permissionSummary)
+        assertEquals(listOf(1, 2, 3, 4), p.options.map { it.number })
+        assertEquals("Yes, and always allow in this conversation for commands that start with 'echo'", p.options[1].label)
+        assertEquals("Yes, and always allow for commands that start with 'echo' (Persist to settings.json)", p.options[2].label)
+        assertEquals("accept-edits", s.mode)
+    }
+
+    @Test fun antigravityWrappedLastOption() {
+        val lines = listOf(
+            "Command",
+            "────────────────────────────────────────────",
+            "",
+            "Requesting permission for:",
+            "   rm -rf /tmp/foo",
+            "",
+            "Run this command?",
+            "> 1. Yes, run command",
+            "  2. No, cancel and tell Antigravity",
+            "what to do differently",
+            "",
+            "  ↑/↓ Navigate · tab Amend",
+            "esc to cancel           Gemini 4 Neon · high",
+        )
+        val p = ClaudeScreenReader.readMenuOf(lines)!!
+        assertEquals(listOf(1, 2), p.options.map { it.number })
+        assertEquals("No, cancel and tell Antigravity what to do differently", p.options[1].label)
+    }
+
+    @Test fun antigravityUnnumberedTrustPrompt() {
+        val lines = javaClass.classLoader!!.getResource("screens/agy-trust-folder.txt")!!.readText().lines()
+        val s = AgentProfiles.antigravity.read(lines)
+        val p = s.prompt!!
+        assertEquals("Do you trust the contents of this project?", p.question)
+        assertTrue(p.permission)
+        assertFalse(p.numbered)
+        assertEquals(listOf("Yes, I trust this folder", "No, exit"), p.options.map { it.label })
+        assertTrue(p.options[0].selected)
+        assertFalse(p.options[1].selected)
+    }
+
+    @Test fun antigravityAskQuestionFiltersWriteInAndMatchesSidecar() {
+        val lines = javaClass.classLoader!!.getResource("screens/agy-ask-question.txt")!!.readText().lines()
+        val s = AgentProfiles.antigravity.read(lines)
+        val p = s.prompt!!
+        assertEquals("Question 1/1: Do you prefer Python or Rust?", p.question)
+        assertFalse(p.permission)
+        assertTrue(p.numbered)
+        assertEquals(listOf("Python", "Rust", "Write-in..."), p.options.map { it.label })
+        assertEquals(listOf("Python", "Rust"), p.answers.map { it.label })
+        assertEquals("plan", s.mode)
+        assertFalse(s.working)
+
+        val sidecarPrompt = MenuPrompt(
+            question = "Do you prefer Python or Rust?",
+            context = emptyList(),
+            options = listOf(
+                MenuOption(1, "Python", null, true),
+                MenuOption(2, "Rust", null, false),
+            ),
+        )
+        assertTrue(p.matchesSidecar(sidecarPrompt))
+    }
+
+    @Test fun antigravityIdleAndWorkingHaveNoPrompt() {
+        val idleLines = javaClass.classLoader!!.getResource("screens/agy-idle.txt")!!.readText().lines()
+        val idle = AgentProfiles.antigravity.read(idleLines)
+        assertNull(idle.prompt)
+        assertFalse(idle.working)
+        assertEquals("accept-edits", idle.mode)
+        assertEquals("Gemini 4 Neon", idle.model)
+        assertEquals("high", idle.effort)
+
+        val workLines = javaClass.classLoader!!.getResource("screens/agy-working.txt")!!.readText().lines()
+        val work = AgentProfiles.antigravity.read(workLines)
+        assertNull(work.prompt)
+        assertTrue(work.working)
+        assertEquals("accept-edits", work.mode)
+    }
 }

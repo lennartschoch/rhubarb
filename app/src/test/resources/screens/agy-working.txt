@@ -1,0 +1,8 @@
+# Captured from Antigravity CLI 1.5.29 working screen
+● Ran (echo hi-from-probe) (ctrl+o to expand)
+⣷  Running command...
+└ Tip: Press ctrl+b to send a long task to the background.
+────────────────────────────────────────────────────────────────────────────────
+> Accept-edits mode: file edits auto-approved (shift+tab to cycle)
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                accept-edits · Gemini 4 Neon · high

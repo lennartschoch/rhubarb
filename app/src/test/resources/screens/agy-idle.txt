@@ -1,0 +1,7 @@
+# Captured from Antigravity CLI 1.5.28 idle screen
+  Created a zero-dependency Python web server at server.py.
+
+────────────────────────────────────────────────────────────────────────────────
+> Accept-edits mode: file edits auto-approved (shift+tab to cycle)
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                              accept-edits · Gemini 4 Neon · high

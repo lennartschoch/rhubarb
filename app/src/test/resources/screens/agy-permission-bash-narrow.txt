@@ -1,0 +1,33 @@
+# Captured from Antigravity CLI 1.5.29 at 44x32 (narrow phone width)
+  Antigravity CLI 1.5.29
+  Gemini 4 Neon (High)
+  /tmp/agy-perm2
+
+─────────────────────────────────────────
+> First create hello.txt containing hello,
+  then run: ls -la
+  /tmp/does-not-matter-long-command-name
+
+○ Thought for 5.4s (Absence of an activ...)
+● Ran (pwd)
+● Edited 1 file (hello.txt)
+● Ran (ls -la /tmp...) (ctrl+o to expand)
+
+Command
+────────────────────────────────────────────
+
+Requesting permission for:
+   ls -la
+/tmp/does-not-matter-long-command-name
+
+Run this command?
+> 1. Yes, run command
+  2. Yes, and always allow in this
+conversation for commands that start with
+'ls'
+  3. Yes, and always allow for commands that
+start with 'ls' (Persist to settings.json)
+  4. No, cancel
+
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/exp
+esc to cancel           Gemini 4 Neon · high
