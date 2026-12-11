@@ -5,6 +5,10 @@ import android.content.Context
 import dev.jwise.rhubarb.rex.RexControl
 import dev.jwise.rhubarb.rex.RexHub
 import dev.jwise.rhubarb.service.Notifier
+import dev.jwise.rhubarb.ssh.SshAuthProvider
+import dev.jwise.rhubarb.ssh.SshEndpoint
+import dev.jwise.rhubarb.ssh.SshKeyStore
+import dev.jwise.rhubarb.ssh.SshTunnelPool
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -19,6 +23,8 @@ class RexApp : Application() {
     lateinit var notifier: Notifier
         private set
     lateinit var settings: Settings
+        private set
+    lateinit var sshKeys: SshKeyStore
         private set
 
     private val _hub = MutableStateFlow<RexHub?>(null)
@@ -39,6 +45,11 @@ class RexApp : Application() {
         super.onCreate()
         instance = this
         settings = Settings(this)
+        sshKeys = SshKeyStore(this)
+        RexControl.sshAuthProvider = object : SshAuthProvider {
+            override fun configureIdentities(jsch: com.jcraft.jsch.JSch) = sshKeys.attachIdentity(jsch)
+            override fun pinnedFingerprint(hostKeyId: String): String? = sshKeys.pinnedHostKey(hostKeyId)?.fingerprint
+        }
         notifier = Notifier(this)
         notifier.createChannels()
     }
@@ -78,9 +89,12 @@ class RexApp : Application() {
             .distinctBy { Settings.hostKey(it.second) }
     }
 
-    /** A readable default name for the server: its Tailscale device name, without "-rex". */
-    fun defaultHostLabel(): String =
-        (serverUrl ?: "Rex").removePrefix("https://").removePrefix("wss://").substringBefore('.').removeSuffix("-rex")
+    /** A readable default name for the server: its Tailscale device name or SSH hostname. */
+    fun defaultHostLabel(): String {
+        val raw = serverUrl ?: return "Rex"
+        SshEndpoint.parse(raw)?.let { return it.host.substringBefore('.') }
+        return raw.removePrefix("https://").removePrefix("wss://").substringBefore('.').removeSuffix("-rex")
+    }
 
     @Synchronized fun acquire(): RexHub? {
         holds++
@@ -96,7 +110,10 @@ class RexApp : Application() {
             scope.launch {
                 kotlinx.coroutines.withTimeoutOrNull(3_000) { dev.jwise.rhubarb.agent.ChatFollowers.closeAll(h) }
                 synchronized(this@RexApp) {
-                    if (holds == 0 && _hub.value === h) { h.stop(); _hub.value = null; reconcileJob?.cancel(); notifier.cancelAllWorking() }
+                    if (holds == 0 && _hub.value === h) {
+                        h.stop(); _hub.value = null; reconcileJob?.cancel(); notifier.cancelAllWorking()
+                        SshTunnelPool.closeAll()
+                    }
                 }
             }
         }

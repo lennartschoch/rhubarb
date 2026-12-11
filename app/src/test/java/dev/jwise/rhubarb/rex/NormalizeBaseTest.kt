@@ -14,5 +14,7 @@ class NormalizeBaseTest {
         assertEquals("ws://studio.local:7399", RexControl.normalizeBase("studio.local:7399"))
         assertEquals("ws://localhost:7399", RexControl.normalizeBase("localhost:7399"))
         assertEquals("wss://192.168.1.20", RexControl.normalizeBase("https://192.168.1.20"))
+        assertEquals("ssh://agent@rex.lennart.codes:2297", RexControl.normalizeBase("ssh://agent@rex.lennart.codes:2297/"))
+        assertEquals("ssh://agent@example.com", RexControl.normalizeBase("ssh://agent@example.com:22"))
     }
 }

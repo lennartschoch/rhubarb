@@ -1,0 +1,24 @@
+[Unit]
+Description=Rex Sidecar UnifiedPush Notification Watcher
+After=network-online.target rex.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agent
+Group=agent
+Environment=REX_SERVER=unix:///home/agent/.local/state/rex/run/server.sock
+Environment=REX_HOST_ID=rex.lennart.codes:2297
+# Set REX_UP_ENDPOINT (copied from Rhubarb Settings -> Notifications -> UnifiedPush)
+# and REX_NTFY_TOKEN (Bearer token for https://ntfy.lennart.codes) in this env file (chmod 0600):
+EnvironmentFile=/home/agent/.config/rex-sidecar/ntfy.env
+ExecStart=/home/agent/.local/bin/rex-sidecar watch-ntfy
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadOnlyPaths=/home/agent/.local/state/rex/run
+
+[Install]
+WantedBy=multi-user.target

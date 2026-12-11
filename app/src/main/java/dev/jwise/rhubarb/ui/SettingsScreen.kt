@@ -38,6 +38,8 @@ import dev.jwise.rhubarb.BuildConfig
 import dev.jwise.rhubarb.RexApp
 import dev.jwise.rhubarb.TerminalColors
 import dev.jwise.rhubarb.ThemeMode
+import dev.jwise.rhubarb.service.DistributorInfo
+import dev.jwise.rhubarb.service.UnifiedPushManager
 import dev.jwise.rhubarb.service.WatchService
 import kotlinx.coroutines.launch
 
@@ -56,9 +58,18 @@ fun SettingsScreen(onBack: () -> Unit, onChangeServer: () -> Unit) {
     val deviceLabel by st.deviceLabel.collectAsState()
     val hostLabel by st.hostLabel.collectAsState()
     val notifyPrograms by st.notifyPrograms.collectAsState()
-    var watch by remember { mutableStateOf(app.watchEnabled) }
+    val upEnabled by st.upEnabled.collectAsState()
+    val upEndpoint by st.upEndpoint.collectAsState()
+    val upError by st.upError.collectAsState()
+    var pickDistributor by remember { mutableStateOf<List<DistributorInfo>?>(null) }
+    var noDistributorDialog by remember { mutableStateOf(false) }
+    var watch by remember { mutableStateOf(app.watchEnabled && !upEnabled) }
     var notifyDone by remember { mutableStateOf(app.notifyDone) }
     var editing by remember { mutableStateOf<String?>(null) } // "host" | "device"
+    var showSshKeys by remember { mutableStateOf(false) }
+    val sshKeys by app.sshKeys.keys.collectAsState()
+    val sshDefaultKeyId by app.sshKeys.defaultKeyId.collectAsState()
+    val activeSshKey = remember(sshKeys, sshDefaultKeyId) { app.sshKeys.activeKey() }
     var forgetting by remember { mutableStateOf<Pair<String, String>?>(null) }
     val hub by app.hub.collectAsState()
     var serverInfo by remember { mutableStateOf<Map<String, String>?>(null) }
@@ -79,16 +90,20 @@ fun SettingsScreen(onBack: () -> Unit, onChangeServer: () -> Unit) {
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 32.dp)) {
             SectionHeader("Connection")
-            GroupItem(0, 3, onClick = { editing = "host" },
+            GroupItem(0, 4, onClick = { editing = "host" },
                 leading = { Icon(Sym.Computer, null) },
                 headline = { Text("Host name") },
                 supporting = { Text(hostLabel ?: app.defaultHostLabel()) })
-            GroupItem(1, 3, onClick = onChangeServer,
+            GroupItem(1, 4, onClick = onChangeServer,
                 leading = { Icon(Sym.Link, null) },
                 headline = { Text("Server") },
                 supporting = { Text(app.serverUrl?.let(::displayAddress) ?: "Not set", maxLines = 1,
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) })
-            GroupItem(2, 3, onClick = { editing = "device" },
+            GroupItem(2, 4, onClick = { showSshKeys = true },
+                leading = { Icon(Sym.Lan, null) },
+                headline = { Text("SSH keys & host keys") },
+                supporting = { Text(activeSshKey?.let { "${it.label} (${it.algorithm})" } ?: "Generate Ed25519 or P-256 key") })
+            GroupItem(3, 4, onClick = { editing = "device" },
                 leading = { Icon(Sym.Badge, null) },
                 headline = { Text("Device name") },
                 supporting = { Text(deviceLabel) })
@@ -133,23 +148,69 @@ fun SettingsScreen(onBack: () -> Unit, onChangeServer: () -> Unit) {
             }
 
             SectionHeader("Notifications")
-            GroupItem(0, 4,
+            val notifCount = if (upEnabled && !upEndpoint.isNullOrBlank()) 6 else 5
+            GroupItem(0, notifCount,
                 leading = { Icon(Sym.NotificationsActive, null) },
-                headline = { Text("Background") },
-                supporting = { Text("Stay connected for alerts") },
+                headline = { Text("UnifiedPush (ntfy)") },
+                supporting = {
+                    val detail = when {
+                        upError != null -> upError!!
+                        upEnabled && !upEndpoint.isNullOrBlank() -> "Active · disables background Rex socket to save battery"
+                        upEnabled -> "Registering with UnifiedPush distributor…"
+                        else -> "Receive alerts via ntfy app without keeping a socket open"
+                    }
+                    Text(detail, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                },
                 trailing = {
-                    Switch(watch, onCheckedChange = {
+                    Switch(upEnabled, onCheckedChange = { want ->
+                        if (want) {
+                            val dists = UnifiedPushManager.listDistributors(ctx)
+                            when {
+                                dists.isEmpty() -> noDistributorDialog = true
+                                dists.size == 1 -> {
+                                    watch = false
+                                    UnifiedPushManager.enable(ctx, dists.first().packageName)
+                                }
+                                else -> pickDistributor = dists
+                            }
+                        } else {
+                            UnifiedPushManager.disable(ctx)
+                        }
+                    })
+                })
+            if (upEnabled && !upEndpoint.isNullOrBlank()) {
+                val ep = upEndpoint!!
+                GroupItem(1, notifCount,
+                    onClick = {
+                        val cm = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                        cm.setPrimaryClip(android.content.ClipData.newPlainText("UnifiedPush endpoint", ep))
+                        android.widget.Toast.makeText(ctx, "Copied UnifiedPush endpoint", android.widget.Toast.LENGTH_SHORT).show()
+                    },
+                    leading = { Icon(Sym.ContentCopy, null) },
+                    headline = { Text("Push endpoint (tap to copy)") },
+                    supporting = { Text(ep, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) })
+            }
+            val off = if (upEnabled && !upEndpoint.isNullOrBlank()) 2 else 1
+            GroupItem(off, notifCount,
+                leading = { Icon(Sym.Lan, null) },
+                headline = { Text("Background (WatchService)") },
+                supporting = {
+                    Text(if (upEnabled) "Disabled while UnifiedPush is active (saves battery)"
+                        else "Keep a persistent foreground Rex connection")
+                },
+                trailing = {
+                    Switch(watch && !upEnabled, enabled = !upEnabled, onCheckedChange = {
                         watch = it; app.watchEnabled = it
                         if (it) WatchService.start(ctx) else WatchService.stop(ctx)
                     })
                 })
-            FlagItem(1, 4, st.liveProgress, Sym.Timelapse, "Live progress", "While an agent works")
-            GroupItem(2, 4,
+            FlagItem(off + 1, notifCount, st.liveProgress, Sym.Timelapse, "Live progress", "While an agent works")
+            GroupItem(off + 2, notifCount,
                 leading = { Icon(Sym.DoneAll, null) },
                 headline = { Text("Finished") },
                 supporting = { Text("When an agent is done") },
                 trailing = { Switch(notifyDone, onCheckedChange = { notifyDone = it; app.notifyDone = it }) })
-            GroupItem(3, 4,
+            GroupItem(off + 3, notifCount,
                 leading = { Icon(Sym.Sms, null) },
                 headline = { Text("Program alerts") },
                 supporting = { Text("Sent by terminal programs") },
@@ -192,7 +253,7 @@ fun SettingsScreen(onBack: () -> Unit, onChangeServer: () -> Unit) {
                 })
 
             SectionHeader("Agents")
-            FlagItem(0, 3, st.chatView, Sym.Chat, "Chat view (experimental)", "Show Claude Code and Codex as a conversation")
+            FlagItem(0, 3, st.chatView, Sym.Chat, "Chat view", "Show Claude Code, Antigravity, and Pi as a conversation")
             FlagItem(1, 3, st.answerButtons, Sym.TouchApp, "Answer buttons", "Tap to answer prompts")
             FlagItem(2, 3, st.claudeBar, Sym.Tune, "Agent controls", "Mode, model and commands")
 
@@ -241,6 +302,45 @@ fun SettingsScreen(onBack: () -> Unit, onChangeServer: () -> Unit) {
                 headline = { Text("Rhubarb ${BuildConfig.VERSION_NAME}") },
                 supporting = { Text("Unofficial Android client for Rex") })
         }
+    }
+
+    if (showSshKeys) {
+        SshKeySheet(onDismiss = { showSshKeys = false })
+    }
+
+    pickDistributor?.let { dists ->
+        AlertDialog(
+            onDismissRequest = { pickDistributor = null },
+            title = { Text("Choose UnifiedPush distributor") },
+            text = {
+                Column {
+                    dists.forEach { d ->
+                        TextButton(
+                            onClick = {
+                                pickDistributor = null
+                                watch = false
+                                UnifiedPushManager.enable(ctx, d.packageName)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("${d.label} (${d.packageName})") }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { pickDistributor = null }) { Text("Cancel") } },
+        )
+    }
+
+    if (noDistributorDialog) {
+        AlertDialog(
+            onDismissRequest = { noDistributorDialog = false },
+            title = { Text("Install ntfy for UnifiedPush") },
+            text = {
+                Text("No UnifiedPush distributor is installed on this phone. Install the open-source ntfy app " +
+                    "(from F-Droid or Google Play), sign in to your ntfy server (or ntfy.sh), then enable UnifiedPush here.")
+            },
+            confirmButton = { TextButton(onClick = { noDistributorDialog = false }) { Text("OK") } },
+        )
     }
 
     forgetting?.let { (label, url) ->

@@ -295,20 +295,21 @@ fun TerminalScreen(sessionId: String, blockId: String, onBack: () -> Unit) {
     val isClaude = prog.name == "Claude Code"
     val agentProfile = dev.jwise.rhubarb.agent.AgentProfiles.forProgram(prog.name)
 
-    // Chat view (Claude Code): the session's transcript as a conversation, followed live through a
-    // hidden helper on the Mac. The top bar switches between it and the terminal.
+    // Chat view (Claude Code, Antigravity, Pi): normalized NDJSON v1 stream from `rex-sidecar`
+    // running inside an ephemeral detached Rex block (compatible with --no-fs).
     val chatPref by app.settings.chatView.value.collectAsState()
-    val chatSource = dev.jwise.rhubarb.agent.TranscriptSources.forProgram(prog.name)
-    val follower = remember(chatSource) {
-        chatSource?.let { src ->
-            dev.jwise.rhubarb.agent.ChatFollowers.get("$sessionId/$blockId/${src.program}") {
-                dev.jwise.rhubarb.agent.TranscriptFollower(h, sessionId, app.scope, app.settings.installId, src, blockId)
+    val chatSupported = dev.jwise.rhubarb.agent.TranscriptFollower.supportsChat(prog.name, prog.agent)
+    val agentHint = dev.jwise.rhubarb.agent.TranscriptFollower.agentHintFor(prog.name)
+    val follower = remember(chatSupported, agentHint) {
+        if (chatSupported) {
+            dev.jwise.rhubarb.agent.ChatFollowers.get("$sessionId/$blockId/$agentHint") {
+                dev.jwise.rhubarb.agent.TranscriptFollower(h, sessionId, app.scope, app.settings.installId, agentHint, blockId)
             }
-        }
+        } else null
     }
     // Remembered with the reader, so it survives leaving the app.
     var chatChoice by remember(follower) { mutableStateOf(follower?.choice) }
-    val showChat = chatSource != null && (chatChoice ?: chatPref)
+    val showChat = chatSupported && (chatChoice ?: chatPref)
     // The reader stops with the screen (its helper is closed) but keeps what it has shown.
     DisposableEffect(follower) { onDispose { follower?.stop() } }
     // Whenever the pane comes back on screen, make sure the chat reader is running (start() does
@@ -322,14 +323,19 @@ fun TerminalScreen(sessionId: String, blockId: String, onBack: () -> Unit) {
     }
     LaunchedEffect(follower, showChat, h, resumed) {
         if (follower == null || !showChat) return@LaunchedEffect
-        val cwd = runCatching {
+        val fg = runCatching {
             h.control.blockCall(sessionId, blockId, "com.superlogical.terminal.process")?.jsonObject
-                ?.get("foreground")?.jsonObject?.get("cwd")?.jsonPrimitive?.contentOrNull
-        }.getOrNull() ?: bl?.pwd?.let { p -> if (p.startsWith("file://")) "/" + p.removePrefix("file://").substringAfter('/') else p }
-        if (cwd != null) follower.start(cwd, h)
+                ?.get("foreground")?.jsonObject
+        }.getOrNull()
+        val cwd = fg?.get("cwd")?.jsonPrimitive?.contentOrNull
+            ?: bl?.pwd?.let { p -> if (p.startsWith("file://")) "/" + p.removePrefix("file://").substringAfter('/') else p }
+        val pid = fg?.get("pid")?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: bl?.processPid
+        if (cwd != null) follower.start(cwd, pid, h)
     }
     val chatItems by (follower?.items ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
     val chatStatus by (follower?.status ?: remember { kotlinx.coroutines.flow.MutableStateFlow<String?>(null) }).collectAsState()
+    val sidecarMeta by (follower?.meta ?: remember { kotlinx.coroutines.flow.MutableStateFlow(dev.jwise.rhubarb.agent.SidecarMeta()) }).collectAsState()
+    val sidecarPrompt by (follower?.prompt ?: remember { kotlinx.coroutines.flow.MutableStateFlow<dev.jwise.rhubarb.agent.MenuPrompt?>(null) }).collectAsState()
     val answerOn by app.settings.answerButtons.value.collectAsState()
     val stripOn by app.settings.claudeBar.value.collectAsState()
     var claude by remember { mutableStateOf<dev.jwise.rhubarb.agent.ClaudeScreen?>(null) }
@@ -521,7 +527,7 @@ fun TerminalScreen(sessionId: String, blockId: String, onBack: () -> Unit) {
                     }
                 },
                 actions = {
-                    if (chatSource != null) IconButton(onClick = { chatChoice = !showChat; follower?.choice = chatChoice }) {
+                    if (chatSupported) IconButton(onClick = { chatChoice = !showChat; follower?.choice = chatChoice }) {
                         if (showChat) Icon(Sym.Terminal, "Show the terminal") else Icon(Sym.Chat, "Show the conversation")
                     }
                     var paneMenu by remember { mutableStateOf(false) }
@@ -590,7 +596,8 @@ fun TerminalScreen(sessionId: String, blockId: String, onBack: () -> Unit) {
                 } else {
                     AndroidView(factory = { webView }, modifier = Modifier.fillMaxSize())
                 }
-                if (showChat) ChatView(chatItems, chatStatus, claude?.working == true, termBg, termFg, Modifier.fillMaxSize(),
+                val isWorking = claude?.working == true || bl?.top?.state == "working" || sidecarMeta.state == "working"
+                if (showChat) ChatView(chatItems, chatStatus, isWorking, termBg, termFg, Modifier.fillMaxSize(),
                     anchor = follower?.anchor, onAnchor = { follower?.anchor = it })
                 // Invisible owner of the soft keyboard; tapping the terminal focuses it.
                 AndroidView(factory = { inputView }, modifier = Modifier.size(1.dp))
@@ -610,11 +617,11 @@ fun TerminalScreen(sessionId: String, blockId: String, onBack: () -> Unit) {
                     }
                 }
             }
-            if (!finding && agentProfile != null) {
-                claude?.prompt?.takeIf { answerOn && it.answers.isNotEmpty() }?.let { p ->
+            if (!finding && (agentProfile != null || sidecarPrompt != null)) {
+                (claude?.prompt ?: sidecarPrompt)?.takeIf { answerOn && it.answers.isNotEmpty() }?.let { p ->
                     AnswerCard(p, answering) { o -> answer(p, o) }
                 }
-                if (stripOn) AgentStrip(agentProfile, claude, onKeys = { k -> jumpToLive(); send(k); scope.launch { delay(400); readTick++ } }, onCommand = ::command)
+                if (stripOn && agentProfile != null) AgentStrip(agentProfile, claude, onKeys = { k -> jumpToLive(); send(k); scope.launch { delay(400); readTick++ } }, onCommand = ::command)
             }
             if (finding) FindBar(
                 query = findQuery, onQuery = { findQuery = it },

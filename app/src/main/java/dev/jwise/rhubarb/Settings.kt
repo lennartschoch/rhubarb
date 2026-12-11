@@ -88,6 +88,28 @@ class Settings(private val ctx: Context) {
     val notifyPrograms: StateFlow<Boolean> = _notifyPrograms
     fun setNotifyPrograms(v: Boolean) { p.edit().putBoolean("notify_programs", v).apply(); _notifyPrograms.value = v }
 
+    // UnifiedPush (ntfy) state — mutually exclusive with persistent WatchService foreground connection.
+    private val _upEnabled = flow(p.getBoolean("up_enabled", false))
+    val upEnabled: StateFlow<Boolean> = _upEnabled
+    fun setUnifiedPushEnabled(v: Boolean) { p.edit().putBoolean("up_enabled", v).apply(); _upEnabled.value = v }
+
+    private val _upEndpoint = flow(p.getString("up_endpoint", null))
+    val upEndpoint: StateFlow<String?> = _upEndpoint
+    private val _upError = flow<String?>(null)
+    val upError: StateFlow<String?> = _upError
+    fun setUnifiedPushEndpoint(url: String?, error: String?) {
+        p.edit().putString("up_endpoint", url).apply()
+        _upEndpoint.value = url
+        _upError.value = error
+    }
+
+    private val _upDistributor = flow(p.getString("up_distributor", null))
+    val upDistributor: StateFlow<String?> = _upDistributor
+    fun setUnifiedPushDistributor(pkg: String?) {
+        p.edit().putString("up_distributor", pkg).apply()
+        _upDistributor.value = pkg
+    }
+
     /** A random ID for this install, to tell this phone's hidden helper panes from other devices'. */
     val installId: String = p.getString("install_id", null) ?: java.util.UUID.randomUUID().toString().take(8).also {
         p.edit().putString("install_id", it).apply()

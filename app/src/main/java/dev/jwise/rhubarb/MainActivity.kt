@@ -61,8 +61,35 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIntent(i: Intent?) {
-        val s = i?.getStringExtra(Notifier.EXTRA_SESSION); val b = i?.getStringExtra(Notifier.EXTRA_BLOCK)
-        if (s != null && b != null) deepLink.value = s to b
+        val data = i?.data
+        val isDeepLinkUri = data != null && data.scheme == "rhubarb" && data.host == "open"
+        val host = (if (isDeepLinkUri) data.getQueryParameter("host") else null)
+            ?: i?.getStringExtra(Notifier.EXTRA_HOST)
+        val s = (if (isDeepLinkUri) data.getQueryParameter("session") else null)
+            ?: i?.getStringExtra(Notifier.EXTRA_SESSION)
+        val b = (if (isDeepLinkUri) data.getQueryParameter("block") else null)
+            ?: i?.getStringExtra(Notifier.EXTRA_BLOCK)
+        val view = (if (isDeepLinkUri) data.getQueryParameter("view") else null)
+            ?: i?.getStringExtra(Notifier.EXTRA_VIEW)
+
+        if (!host.isNullOrBlank()) {
+            val app = application as RexApp
+            val curKey = app.serverUrl?.let(Settings::hostKey)
+            val wantKey = host.trim().lowercase()
+            if (curKey != null && curKey != wantKey && !curKey.endsWith("@$wantKey")) {
+                val match = app.settings.savedHosts.value.firstOrNull { (_, url) ->
+                    val k = Settings.hostKey(url)
+                    k == wantKey || k.endsWith("@$wantKey")
+                }
+                if (match != null) app.switchServer(match.second, match.first)
+            }
+        }
+        if (!s.isNullOrBlank() && !b.isNullOrBlank()) {
+            if (view == "chat" || view == "terminal") {
+                dev.jwise.rhubarb.agent.ChatFollowers.preferView(s, b, view == "chat")
+            }
+            deepLink.value = s to b
+        }
         IncomingShare.from(i)?.let { ShareInbox.waiting.value = it }
     }
 
@@ -72,8 +99,10 @@ class MainActivity : ComponentActivity() {
             foreground = true; acquire()
             // Chats closed when the app left the screen pick up again on the same connection.
             hub.value?.let { dev.jwise.rhubarb.agent.ChatFollowers.resumeAll(it) }
-            // Android stops the service on an app update or force stop; bring it back if it's on.
-            if (watchEnabled) runCatching { dev.jwise.rhubarb.service.WatchService.start(this@MainActivity) }
+            // Never revive WatchService while UnifiedPush is enabled (saves Android battery).
+            if (watchEnabled && !settings.upEnabled.value) {
+                runCatching { dev.jwise.rhubarb.service.WatchService.start(this@MainActivity) }
+            }
         }
     }
     override fun onStop() {

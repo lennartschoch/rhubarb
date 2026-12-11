@@ -99,7 +99,33 @@ object AgentProfiles {
         read = { lines -> ClaudeScreen(working = working(lines)) },
     )
 
-    private val all = listOf(claude, codex, openCode, copilot, gemini)
+    val antigravity = AgentProfile(
+        program = "Antigravity",
+        modelCommand = "/model",
+        commands = listOf("/plan", "/compact", "/grill-me", "/boost", "/clear"),
+        confirm = setOf("/clear"),
+        read = { lines ->
+            ClaudeScreen(
+                prompt = ClaudeScreenReader.readMenuOf(lines),
+                working = working(lines),
+            )
+        },
+    )
+
+    val pi = AgentProfile(
+        program = "Pi",
+        modelCommand = "/model",
+        commands = listOf("/compact", "/tree", "/resume", "/settings", "/new"),
+        confirm = setOf("/new"),
+        read = { lines ->
+            ClaudeScreen(
+                prompt = ClaudeScreenReader.readMenuOf(lines),
+                working = working(lines),
+            )
+        },
+    )
+
+    private val all = listOf(claude, antigravity, pi, codex, openCode, copilot, gemini)
 
     fun forProgram(name: String): AgentProfile? = all.firstOrNull { it.program == name }
 

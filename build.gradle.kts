@@ -4,8 +4,10 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization") version "2.4.21" apply false
 }
 
-// ~/Documents syncs to iCloud Drive, which drops "file 2.class" copies into build output
-// mid-build and breaks R8. Keep all build output in ~/Library/Caches instead.
-allprojects {
-    layout.buildDirectory.set(file("${System.getProperty("user.home")}/Library/Caches/rexAndroid/${project.name}"))
+// On macOS, ~/Documents syncs to iCloud Drive, which can drop duplicate files into build folders
+// and break R8. Keep build output in ~/Library/Caches on macOS, and standard build/ on Linux/CI.
+if (System.getProperty("os.name").lowercase().contains("mac")) {
+    allprojects {
+        layout.buildDirectory.set(file("${System.getProperty("user.home")}/Library/Caches/rexAndroid/${project.name}"))
+    }
 }

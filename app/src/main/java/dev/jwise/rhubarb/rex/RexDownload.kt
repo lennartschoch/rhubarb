@@ -36,9 +36,7 @@ object RexDownload {
 
     class Downloaded(val file: File, val name: String)
 
-    private val http: OkHttpClient by lazy {
-        RexControl.http.newBuilder().minWebSocketMessageToCompress(Long.MAX_VALUE).build()
-    }
+    // Data streams go through RexControl.sockets(..., disableCompression = true) so ssh:// shares the SSH session.
 
     /** Where downloads wait until they're saved or shared. Served by the app's FileProvider. */
     fun dir(ctx: Context) = File(ctx.cacheDir, "shared/downloads")
@@ -86,8 +84,8 @@ object RexDownload {
         val sink = FileOutputStream(out)
         var got = 0L
         var handshaken = false
-        val req = Request.Builder().url("$baseUrl/api/data").header("Sec-WebSocket-Protocol", "rex.data.bytes.v1").build()
-        val ws = http.newWebSocket(req, object : WebSocketListener() {
+        val req = Request.Builder().url(RexControl.wsUrl(baseUrl, "/api/data")).header("Sec-WebSocket-Protocol", "rex.data.bytes.v1").build()
+        val ws = RexControl.sockets(baseUrl, disableCompression = true).newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 webSocket.send((byteArrayOf(0x01) + ticket).toByteString())
             }

@@ -41,6 +41,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,6 +56,8 @@ import com.journeyapps.barcodescanner.ScanOptions
 import dev.jwise.rhubarb.RexApp
 import dev.jwise.rhubarb.rex.ConnState
 import dev.jwise.rhubarb.rex.RexControl
+import dev.jwise.rhubarb.ssh.SshEndpoint
+import dev.jwise.rhubarb.ssh.SshHostKeyChallenge
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -81,7 +84,7 @@ fun ServerScreen(onSaved: () -> Unit) {
                     style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(if (compact) 20.dp else 28.dp))
                 Step(1, "Run Rex.", "Download and start Rex Server from Superlogical.")
-                Step(2, "Connect this device.", "Connect via Tailscale, VPN, or local IP.")
+                Step(2, "Connect this device.", "Connect via SSH (ssh://user@host:port), Tailscale, or local IP.")
                 Step(3, "Add your server.", "Scan the Rex QR code or enter the URL manually.")
                 Spacer(Modifier.height(24.dp))
             }
@@ -155,6 +158,7 @@ fun AddServerSheet(title: String, initialUrl: String, onDismiss: () -> Unit, onS
 /** An address that would connect without encryption (http/ws to anything but a Tailscale name, which WireGuard encrypts). */
 private fun unencrypted(url: String): Boolean {
     val u = url.trim().lowercase()
+    if (u.startsWith("ssh://")) return false
     val plain = u.startsWith("http://") || u.startsWith("ws://")
     return plain && !u.substringAfter("://").substringBefore('/').substringBefore(':').endsWith(".ts.net")
 }
@@ -170,31 +174,61 @@ private fun ServerForm(initialUrl: String, onSaved: () -> Unit, scanFirst: Boole
     var name by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var hostKeyChallenge by remember { mutableStateOf<SshHostKeyChallenge?>(null) }
+    var manageKeys by remember { mutableStateOf(false) }
+    val sshKeys by app.sshKeys.keys.collectAsState()
+    val defaultKeyId by app.sshKeys.defaultKeyId.collectAsState()
+    val activeKey = remember(sshKeys, defaultKeyId) { app.sshKeys.activeKey() }
+    val isSsh = SshEndpoint.isSsh(url)
     val scope = rememberCoroutineScope()
 
     fun connect() {
         if (url.isBlank() || busy) return
+        if (SshEndpoint.isSsh(url)) {
+            val ep = SshEndpoint.parse(url)
+            if (ep == null || ep.user.isBlank()) {
+                error = "Use ssh://user@host[:port], e.g. ssh://agent@rex.lennart.codes:2297"
+                return
+            }
+            if (app.sshKeys.activeKey() == null) {
+                error = "Add or generate an SSH key first."
+                manageKeys = true
+                return
+            }
+        }
         busy = true; error = null
         scope.launch {
-            val c = RexControl(RexControl.normalizeBase(url), app.scope, "Rhubarb (setup)")
+            val normalized = RexControl.normalizeBase(url)
+            val c = RexControl(normalized, app.scope, "Rhubarb (setup)")
             c.start()
-            val st = withTimeoutOrNull(12_000) { c.state.first { it is ConnState.Connected || it is ConnState.Failed } }
-            c.stop()
+            val st = withTimeoutOrNull(15_000) { c.state.first { it is ConnState.Connected || it is ConnState.Failed } }
+            // Keep the authenticated SSH tunnel warm when setup succeeds so RexHub reuses the same session!
+            c.stop(closeSshTunnel = st !is ConnState.Connected)
             when (st) {
                 is ConnState.Connected -> {
-                    val sameServer = RexControl.normalizeBase(url) == app.serverUrl?.let { RexControl.normalizeBase(it) }
+                    val sameServer = normalized == app.serverUrl?.let { RexControl.normalizeBase(it) }
                     when {
                         name.isNotBlank() -> app.settings.setHostLabel(name.trim())
                         !sameServer -> app.settings.setHostLabel(null)
                     }
-                    app.serverUrl = url.trim()
-                    app.settings.rememberHost(app.settings.hostLabel.value ?: app.defaultHostLabel(), url.trim())
+                    app.serverUrl = normalized
+                    app.settings.rememberHost(app.settings.hostLabel.value ?: app.defaultHostLabel(), normalized)
                     busy = false
                     onSaved()
                     return@launch
                 }
-                is ConnState.Failed -> error = "Couldn't connect: ${st.reason}"
-                else -> error = "Timed out. Is Tailscale on and connected on this phone?"
+                is ConnState.Failed -> {
+                    if (st.hostKeyChallenge != null) {
+                        hostKeyChallenge = st.hostKeyChallenge
+                    } else {
+                        error = "Couldn't connect: ${st.reason}"
+                    }
+                }
+                else -> error = if (SshEndpoint.isSsh(url)) {
+                    "Timed out connecting over SSH. Check host, port, and firewall."
+                } else {
+                    "Timed out. Is Tailscale on and connected on this phone?"
+                }
             }
             busy = false
         }
@@ -216,13 +250,13 @@ private fun ServerForm(initialUrl: String, onSaved: () -> Unit, scanFirst: Boole
         OutlinedTextField(
             value = url, onValueChange = { url = it; error = null },
             label = { Text("Address") },
-            placeholder = { Text("my-mac-rex.tailnet-name.ts.net") },
+            placeholder = { Text("ssh://agent@rex.example.com:2297") },
             trailingIcon = {
                 IconButton(enabled = !busy, onClick = { startScan() }) { Icon(Sym.QrCodeScanner, "Scan QR code") }
             },
             supportingText = {
                 Text(error ?: if (unencrypted(url)) "Not encrypted: others on this network could see what you type and read."
-                    else "Tailnet name, host:port or https:// address. Or scan the code from rex server tailscale pair.")
+                    else "ssh://user@host[:port], tailnet name, or https:// address.")
             },
             isError = error != null,
             singleLine = true,
@@ -239,6 +273,31 @@ private fun ServerForm(initialUrl: String, onSaved: () -> Unit, scanFirst: Boole
             keyboardActions = KeyboardActions(onGo = { connect() }),
             modifier = Modifier.fillMaxWidth(),
         )
+        if (isSsh) {
+            androidx.compose.material3.Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            activeKey?.let { "SSH key: ${it.label} (${it.algorithm})" } ?: "No SSH key configured",
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        Text(
+                            activeKey?.fingerprint ?: "Generate an Ed25519 / P-256 key or import one",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    TextButton(onClick = { manageKeys = true }) { Text("Keys") }
+                }
+            }
+        }
         Button(
             enabled = url.isNotBlank() && !busy,
             onClick = { connect() },
@@ -247,5 +306,24 @@ private fun ServerForm(initialUrl: String, onSaved: () -> Unit, scanFirst: Boole
             if (busy) CircularProgressIndicator(Modifier.size(18.dp).padding(end = 0.dp), strokeWidth = 2.dp)
             else Text("Connect")
         }
+    }
+
+    hostKeyChallenge?.let { ch ->
+        HostKeyConfirmDialog(
+            challenge = ch,
+            onTrust = {
+                app.sshKeys.pinHostKey(ch.hostKeyId, ch.algorithm, ch.fingerprint)
+                hostKeyChallenge = null
+                connect()
+            },
+            onReject = {
+                hostKeyChallenge = null
+                error = "Host key rejected."
+            },
+        )
+    }
+
+    if (manageKeys) {
+        SshKeySheet(onDismiss = { manageKeys = false })
     }
 }

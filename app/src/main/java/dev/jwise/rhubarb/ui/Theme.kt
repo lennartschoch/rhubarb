@@ -128,10 +128,19 @@ fun programOf(l: BlockLive?): Program {
     val app = l?.statuses?.values?.firstNotNullOfOrNull { it.app }?.lowercase()
     val name = l?.processName?.lowercase().orEmpty()
     val path = l?.processPath?.lowercase().orEmpty()
-    fun has(vararg k: String) = k.any { app == it || name == it || path.contains("/$it/") || path.endsWith("/$it") }
+    val script = l?.processScript?.lowercase().orEmpty()
+    val argv0 = l?.processArgv0?.lowercase().orEmpty()
+    fun has(vararg k: String) = k.any {
+        app == it || name == it || argv0 == it || argv0.endsWith("/$it") ||
+            path.contains("/$it/") || path.endsWith("/$it") ||
+            script.contains("/$it/") || script.endsWith("/$it") || script.contains("-$it-") || script.contains("/$it-")
+    }
     return when {
         has("claude-code", "claude") -> Program("Claude Code", Sym.AutoAwesome, agent = true,
             drawable = R.drawable.ic_claude, brandColor = Color(0xFFD97757))
+        has("agy", "antigravity", "antigravity-cli") -> Program("Antigravity", Sym.AutoAwesome, agent = true,
+            glyph = "✦", brandColor = Color(0xFF4F46E5))
+        has("pi", "pi-coding-agent") -> Program("Pi", Sym.SmartToy, agent = true, glyph = "π", brandColor = Color(0xFF0F766E))
         has("gemini") -> brand("Gemini CLI", R.drawable.ic_gemini, Color(0xFF8E75B2))
         has("copilot") -> brand("Copilot CLI", R.drawable.ic_copilot, brandBlack)
         has("opencode") -> brand("OpenCode", R.drawable.ic_opencode, brandBlack)
@@ -139,7 +148,6 @@ fun programOf(l: BlockLive?): Program {
         has("qwen") -> brand("Qwen Code", R.drawable.ic_qwen, Color(0xFF6950EF))
         has("vibe", "mistral") -> brand("Mistral Vibe", R.drawable.ic_mistral, Color(0xFFFA520F))
         has("ollama") -> brand("Ollama", R.drawable.ic_ollama, brandBlack)
-        has("pi") -> Program("Pi", Sym.SmartToy, agent = true, glyph = "π")
         has("codex") -> brand("Codex", R.drawable.ic_codex, Color(0xFF5468FF))
         has("aider", "goose", "crush", "amp", "kiro-cli", "droid", "kimi") -> Program(app ?: name, Sym.SmartToy, agent = true)
         has("vim", "nvim", "vi", "hx", "helix", "nano", "emacs", "micro") -> Program(name, Sym.EditNote)

@@ -194,19 +194,26 @@ internal class DemoServer private constructor() : WebSocket.Factory {
         "",
     ) + claudeIdle()
 
-    // Chat lines in the compact format the chat view reads.
-    private fun user(u: String, s: String) = buildJsonObject { put("t", "user"); put("u", u); put("s", s) }.toString()
+    // Chat lines in the normalized NDJSON v1 format emitted by rex-sidecar.
+    private var demoSeq = 1
+    private fun user(u: String, s: String) = buildJsonObject {
+        put("v", 1); put("seq", demoSeq++); put("type", "message")
+        put("id", u); put("role", "user"); put("text", s)
+    }.toString()
     private fun text(u: String, x: String) = buildJsonObject {
-        put("t", "assistant"); put("u", u)
-        put("p", buildJsonArray { add(buildJsonObject { put("t", "text"); put("x", x) }) })
+        put("v", 1); put("seq", demoSeq++); put("type", "message")
+        put("id", u); put("role", "assistant"); put("text", x)
     }.toString()
     private fun tool(id: String, n: String, input: String) = buildJsonObject {
-        put("t", "assistant"); put("u", "$id.call")
-        put("p", buildJsonArray { add(buildJsonObject { put("t", "tool"); put("id", id); put("n", n); put("i", input) }) })
+        put("v", 1); put("seq", demoSeq++); put("type", "tool_call")
+        put("id", id); put("name", n)
+        put("kind", if (n == "Bash") "command" else "edit")
+        put("summary", if (n == "Bash") "npm run" else "Edited file")
+        runCatching { RexControl.json.parseToJsonElement(input).jsonObject }.getOrNull()?.let { put("input", it) }
     }.toString()
     private fun result(id: String, x: String, err: Boolean = false) = buildJsonObject {
-        put("t", "user"); put("u", "$id.r")
-        put("p", buildJsonArray { add(buildJsonObject { put("t", "result"); put("id", id); put("x", x); put("e", if (err) 1 else 0) }) })
+        put("v", 1); put("seq", demoSeq++); put("type", "tool_result")
+        put("id", "$id.r"); put("call_id", id); put("output", x); put("is_error", err)
     }.toString()
 
     private fun allPanes() = sessions.flatMap { s -> s.windows.flatMap { it.panes } }
@@ -632,8 +639,13 @@ internal class DemoServer private constructor() : WebSocket.Factory {
     private fun startHelper(h: Pane) {
         h.started = true
         val p = h.follows
-        if (p == null) { output(h, "{\"t\":\"rhubarb\",\"none\":1}\r\n"); return }
-        output(h, "{\"t\":\"rhubarb\",\"ok\":1}\r\n" + p.chat.joinToString("") { "$it\r\n" })
+        if (p == null) {
+            output(h, "{\"v\":1,\"seq\":1,\"type\":\"status\",\"state\":\"not_found\",\"detail\":\"No demo conversation\"}\n{\"v\":1,\"seq\":2,\"type\":\"backlog_end\"}\n")
+            return
+        }
+        val hello = """{"v":1,"seq":1,"type":"hello","agent":"claude_code","session_id":"${p.id}","cwd":"${p.cwd}"}"""
+        val end = """{"v":1,"seq":9999,"type":"backlog_end"}"""
+        output(h, "$hello\n" + p.chat.joinToString("") { "$it\n" } + "$end\n")
     }
 
     private fun chat(p: Pane, line: String) {

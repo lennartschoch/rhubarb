@@ -17,12 +17,9 @@ android {
         // Ship librexterm's symbol table inside the bundle so Play can name native frames.
         ndk { debugSymbolLevel = "SYMBOL_TABLE" }
     }
-    // The NDK that strips librexterm.so when packaging; same one scripts/build-native.sh uses.
-    ndkVersion = "30.0.16248370"
+    // NDK used to build and strip librexterm.so (matches scripts/build-native.sh).
+    ndkVersion = "29.0.14206865"
 
-    // The Play upload key lives outside the repo. Its location and password come from
-    // ~/.gradle/gradle.properties (RHUBARB_UPLOAD_STORE_FILE, RHUBARB_UPLOAD_PASSWORD);
-    // without them, release builds fall back to the debug key so anyone can still build.
     val uploadStore = providers.gradleProperty("RHUBARB_UPLOAD_STORE_FILE").orNull
         ?.let { file(it.replaceFirst("~", System.getProperty("user.home"))) }
         ?.takeIf { it.exists() }
@@ -34,7 +31,7 @@ android {
                 storeFile = uploadStore
                 storePassword = uploadPassword
                 keyAlias = providers.gradleProperty("RHUBARB_UPLOAD_KEY_ALIAS").orNull ?: "upload"
-                keyPassword = uploadPassword
+                keyPassword = providers.gradleProperty("RHUBARB_UPLOAD_KEY_PASSWORD").orNull ?: uploadPassword
             }
         }
     }
@@ -50,6 +47,16 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+    packaging {
+        resources {
+            excludes += listOf(
+                "META-INF/versions/9/OSGI-INF/MANIFEST.MF",
+                "META-INF/DEPENDENCIES",
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*",
+            )
+        }
     }
     buildFeatures { compose = true; buildConfig = true }
 }
@@ -72,11 +79,18 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-service:2.9.4")
     implementation("androidx.navigation:navigation-compose:2.9.5")
 
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.squareup.okhttp3:okhttp:5.5.1")
+    // Maintained SSH client + Bouncy Castle crypto (Ed25519, X25519, ML-KEM-768, ChaCha20-Poly1305)
+    implementation("com.github.mwiede:jsch:2.28.9")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.87")
+    implementation("org.bouncycastle:bcpkix-jdk18on:1.87")
+    // UnifiedPush connector for self-hosted ntfy / distributor push delivery
+    implementation("org.unifiedpush.android:connector:3.3.6")
+
     // QR scanning for server addresses: ZXing, fully on-device (no Google Play services or analytics).
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
 
     testImplementation("junit:junit:4.13.2")
 }

@@ -55,6 +55,8 @@ data class Starter(val label: String, val command: String?, val icon: Int?)
 val starters = listOf(
     Starter("Shell", null, null),
     Starter("Claude Code", "claude", R.drawable.ic_claude),
+    Starter("Antigravity", "agy", null),
+    Starter("Pi", "pi", null),
     Starter("Codex", "codex", R.drawable.ic_codex),
     Starter("OpenCode", "opencode", R.drawable.ic_opencode),
     Starter("Copilot", "copilot", R.drawable.ic_copilot),

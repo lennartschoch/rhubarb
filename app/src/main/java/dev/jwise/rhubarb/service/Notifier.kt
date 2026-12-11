@@ -39,6 +39,8 @@ class Notifier(private val ctx: Context) {
         const val CH_WORKING = "working"
         const val EXTRA_SESSION = "session_id"
         const val EXTRA_BLOCK = "block_id"
+        const val EXTRA_HOST = "host_id"
+        const val EXTRA_VIEW = "view"
         const val KEY_REPLY = "reply"
         const val EXTRA_KEYS = "keys"
         const val ACTION_REPLY = "dev.jwise.rhubarb.REPLY"
@@ -71,13 +73,53 @@ class Notifier(private val ctx: Context) {
 
     private fun notifId(blockId: String, slot: Int) = (blockId.hashCode() * 31) + slot
 
-    fun openIntent(sessionId: String, blockId: String): PendingIntent {
-        val i = Intent(ctx, MainActivity::class.java).apply {
+    fun openIntent(sessionId: String, blockId: String, hostId: String? = null, view: String? = null): PendingIntent {
+        val uriBuilder = android.net.Uri.Builder()
+            .scheme("rhubarb")
+            .authority("open")
+            .appendQueryParameter("session", sessionId)
+            .appendQueryParameter("block", blockId)
+        if (!hostId.isNullOrBlank()) uriBuilder.appendQueryParameter("host", hostId)
+        if (!view.isNullOrBlank()) uriBuilder.appendQueryParameter("view", view)
+        val i = Intent(Intent.ACTION_VIEW, uriBuilder.build(), ctx, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(EXTRA_SESSION, sessionId); putExtra(EXTRA_BLOCK, blockId)
-            data = android.net.Uri.parse("rex://block/$blockId") // unique per block
+            putExtra(EXTRA_SESSION, sessionId)
+            putExtra(EXTRA_BLOCK, blockId)
+            if (!hostId.isNullOrBlank()) putExtra(EXTRA_HOST, hostId)
+            if (!view.isNullOrBlank()) putExtra(EXTRA_VIEW, view)
         }
         return PendingIntent.getActivity(ctx, blockId.hashCode(), i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+    }
+
+    /** Render a push alert received via UnifiedPush (`rex-sidecar watch-ntfy`) with deep-link into the pane. */
+    fun postUnifiedPush(p: UnifiedPushPayload) {
+        val app = RexApp.instance
+        if (app.foreground && app.visibleBlockId == p.block_id) return
+        if (p.event == "done" && !app.notifyDone) return
+        if (p.event == "program" && !app.settings.notifyPrograms.value) return
+
+        val (channel, slot, highPriority) = when (p.event) {
+            "blocked", "error" -> Triple(CH_ATTENTION, 1, true)
+            "done" -> Triple(CH_DONE, 2, false)
+            else -> Triple(CH_PROGRAM, 3, false)
+        }
+        val body = p.msg.ifBlank { p.where_label }
+        val b = NotificationCompat.Builder(ctx, channel)
+            .setSmallIcon(R.drawable.ic_stat_rhubarb)
+            .setContentTitle(p.title.ifBlank { p.where_label })
+            .setContentText(body)
+            .setSubText(p.where_label)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setContentIntent(openIntent(p.session_id, p.block_id, hostId = p.host.ifBlank { null }, view = "chat"))
+            .setAutoCancel(true)
+        if (highPriority) {
+            b.setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            b.setPriority(NotificationCompat.PRIORITY_HIGH)
+        }
+        if ((p.event == "blocked" || p.event == "program") && p.session_id.isNotBlank() && p.block_id.isNotBlank()) {
+            b.addAction(replyAction(p.session_id, p.block_id))
+        }
+        post(notifId(p.block_id.ifBlank { p.title }, slot), b)
     }
 
     private fun replyAction(sessionId: String, blockId: String): NotificationCompat.Action {

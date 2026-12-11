@@ -10,6 +10,7 @@ local.properties
 zig-out/
 native/zig-pkg/
 app/src/main/jniLibs/
+sidecar/target/
 
 # Signing keys and their passwords never go in the repo.
 *.jks

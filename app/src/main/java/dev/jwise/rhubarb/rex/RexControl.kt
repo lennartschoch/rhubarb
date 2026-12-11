@@ -20,6 +20,13 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+import dev.jwise.rhubarb.ssh.SshAuthException
+import dev.jwise.rhubarb.ssh.SshAuthProvider
+import dev.jwise.rhubarb.ssh.SshCommandException
+import dev.jwise.rhubarb.ssh.SshEndpoint
+import dev.jwise.rhubarb.ssh.SshHostKeyChallenge
+import dev.jwise.rhubarb.ssh.SshHostKeyException
+import dev.jwise.rhubarb.ssh.SshTunnelPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -37,7 +44,11 @@ sealed interface ConnState {
     data object Connecting : ConnState
     /** [generation] increments on every (re)connection that was *not* a resume, so state must be re-read. */
     data class Connected(val clientId: String, val resumed: Boolean, val generation: Int) : ConnState
-    data class Failed(val reason: String) : ConnState
+    data class Failed(
+        val reason: String,
+        val fatal: Boolean = false,
+        val hostKeyChallenge: SshHostKeyChallenge? = null,
+    ) : ConnState
 }
 
 /**
@@ -73,14 +84,37 @@ class RexControl(
                 .build()
         }
 
-        /** Accepts `host.ts.net`, `https://host.ts.net`, `host:port`, etc. Returns e.g. `wss://host.ts.net`. */
+        private val httpNoCompress: OkHttpClient by lazy {
+            http.newBuilder().minWebSocketMessageToCompress(Long.MAX_VALUE).build()
+        }
+
+        /** Configured by [dev.jwise.rhubarb.RexApp] on startup to supply SSH identities & pinned host keys. */
+        @Volatile var sshAuthProvider: SshAuthProvider? = null
+
+        /** Accepts `host.ts.net`, `https://host.ts.net`, `host:port`, `ssh://user@host[:port]`, etc. */
         private val localHost = Regex("""\d{1,3}(\.\d{1,3}){3}|ip6|localhost|.+\.local""", RegexOption.IGNORE_CASE)
 
-        /** Where sockets to [base] come from: the network, or the in-app demo server. */
-        fun sockets(base: String): okhttp3.WebSocket.Factory = if (Demo.isDemo(base)) DemoServer.instance else http
+        /** Where sockets to [base] come from: in-app demo, multiplexed SSH tunnel, or direct HTTP/WS. */
+        fun sockets(base: String, disableCompression: Boolean = false): okhttp3.WebSocket.Factory = when {
+            Demo.isDemo(base) -> DemoServer.instance
+            SshEndpoint.isSsh(base) -> {
+                val auth = sshAuthProvider ?: throw SshAuthException("SSH key store not initialized")
+                val tunnel = SshTunnelPool.getOrCreate(base, auth)
+                if (disableCompression) tunnel.dataHttp else tunnel.http
+            }
+            disableCompression -> httpNoCompress
+            else -> http
+        }
+
+        /** Build the WebSocket URL OkHttp connects to; `ssh://` uses a virtual loopback host routed via [SshTunnel]. */
+        fun wsUrl(base: String, path: String): String =
+            if (SshEndpoint.isSsh(base)) "ws://127.0.0.1:7297$path" else "$base$path"
 
         fun normalizeBase(input: String): String {
             var s = input.trim().trimEnd('/')
+            if (SshEndpoint.isSsh(s)) {
+                return SshEndpoint.parse(s)?.canonicalUrl ?: s
+            }
             s = when {
                 s.startsWith("https://") -> "wss://" + s.removePrefix("https://")
                 s.startsWith("http://") -> "ws://" + s.removePrefix("http://")
@@ -119,40 +153,62 @@ class RexControl(
         loopJob = scope.launch { runLoop() }
     }
 
-    fun stop() {
+    fun stop(closeSshTunnel: Boolean = true) {
         stopped = true
         loopJob?.cancel()
         // Close frame => server ends our client immediately (no 60s grace).
         ws?.close(1000, "bye")
         ws = null
+        if (closeSshTunnel && SshEndpoint.isSsh(baseUrl)) {
+            SshTunnelPool.close(baseUrl)
+        }
         failPending("stopped")
         _state.value = ConnState.Idle
     }
 
+    private data class CloseOutcome(
+        val reason: String,
+        val fatal: Boolean = false,
+        val hostKeyChallenge: SshHostKeyChallenge? = null,
+    )
+
     private suspend fun runLoop() {
         var backoff = 1000L
         while (!stopped) {
-            val closed = CompletableDeferred<String>()
+            val closed = CompletableDeferred<CloseOutcome>()
             welcome = CompletableDeferred()
             _state.value = ConnState.Connecting
             openSocket(closed)
-            val reason = closed.await()
-            failPending(reason)
+            val outcome = closed.await()
+            failPending(outcome.reason)
             if (stopped) break
-            _state.value = ConnState.Failed(reason)
-            Log.i(TAG, "control closed: $reason; retrying in ${backoff}ms")
+            _state.value = ConnState.Failed(outcome.reason, outcome.fatal, outcome.hostKeyChallenge)
+            if (outcome.fatal) {
+                Log.w(TAG, "control stopped on fatal error: ${outcome.reason}")
+                break
+            }
+            Log.i(TAG, "control closed: ${outcome.reason}; retrying in ${backoff}ms")
             delay(backoff)
             backoff = (backoff * 2).coerceAtMost(15_000)
             if (welcome.isCompleted) backoff = 1000L
         }
     }
 
-    private fun openSocket(closed: CompletableDeferred<String>) {
+    private fun openSocket(closed: CompletableDeferred<CloseOutcome>) {
         val req = Request.Builder()
-            .url("$baseUrl/api/control")
+            .url(wsUrl(baseUrl, "/api/control"))
             .header("Sec-WebSocket-Protocol", "rex.control.v1")
             .build()
-        ws = sockets(baseUrl).newWebSocket(req, object : WebSocketListener() {
+        val factory = try {
+            sockets(baseUrl)
+        } catch (e: SshAuthException) {
+            closed.complete(CloseOutcome(e.message ?: "SSH auth error", fatal = true))
+            return
+        } catch (e: Exception) {
+            closed.complete(CloseOutcome(e.message ?: "Invalid server URL", fatal = true))
+            return
+        }
+        ws = factory.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 val hello = buildJsonObject {
                     put("type", "hello")
@@ -214,13 +270,37 @@ class RexControl(
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 webSocket.close(code, null)
-                closed.complete(explainClose(code, reason))
+                closed.complete(CloseOutcome(explainClose(code, reason)))
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                closed.complete(explainFailure(baseUrl, t, response?.code))
+                val sshErr = findSshFailure(baseUrl, t)
+                when (sshErr) {
+                    is SshHostKeyException -> closed.complete(
+                        CloseOutcome(sshErr.message ?: "SSH host key verification required", fatal = true, hostKeyChallenge = sshErr.challenge),
+                    )
+                    is SshAuthException -> closed.complete(
+                        CloseOutcome(sshErr.message ?: "SSH authentication failed", fatal = true),
+                    )
+                    is SshCommandException -> closed.complete(
+                        CloseOutcome(sshErr.message ?: "Remote Rex command failed", fatal = true),
+                    )
+                    else -> closed.complete(CloseOutcome(explainFailure(baseUrl, t, response?.code)))
+                }
             }
         })
+    }
+
+    private fun findSshFailure(base: String, t: Throwable): dev.jwise.rhubarb.ssh.SshTransportException? {
+        var cur: Throwable? = t
+        while (cur != null) {
+            if (cur is dev.jwise.rhubarb.ssh.SshTransportException) return cur
+            for (sup in cur.suppressed) {
+                if (sup is dev.jwise.rhubarb.ssh.SshTransportException) return sup
+            }
+            cur = cur.cause
+        }
+        return SshTunnelPool.getIfPresent(base)?.lastFailure()
     }
 
     private fun failPending(reason: String) {

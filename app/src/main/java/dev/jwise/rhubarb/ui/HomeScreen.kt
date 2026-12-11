@@ -138,6 +138,7 @@ fun HomeScreen(onOpen: (String, String) -> Unit, onSettings: () -> Unit, onAddSe
     // Long-press menus ("p:<block>" or "s:<session>") and the confirmation for closing things.
     var menuFor by remember { mutableStateOf<String?>(null) }
     var confirm by remember { mutableStateOf<Confirm?>(null) }
+    var reviewHostKey by remember { mutableStateOf<dev.jwise.rhubarb.ssh.SshHostKeyChallenge?>(null) }
     fun act(what: String, op: suspend (dev.jwise.rhubarb.rex.RexHub) -> Unit) {
         val h = hub ?: return
         menuFor = null
@@ -299,6 +300,7 @@ fun HomeScreen(onOpen: (String, String) -> Unit, onSettings: () -> Unit, onAddSe
                 // instead of landing above the top of a list that hasn't been scrolled.
                 item(key = "top") { Spacer(Modifier.height(1.dp)) }
                 if (conn is ConnState.Failed && sessions.isEmpty()) {
+                    val failed = conn as ConnState.Failed
                     item {
                         Card(
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
@@ -307,8 +309,27 @@ fun HomeScreen(onOpen: (String, String) -> Unit, onSettings: () -> Unit, onAddSe
                             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Icon(Sym.CloudOff, null)
                                 Text("Can't reach $title", style = MaterialTheme.typography.titleMedium)
-                                Text((conn as ConnState.Failed).reason, style = MaterialTheme.typography.bodyMedium)
-                                Text("Check that Tailscale is on, on this phone and the Mac.", style = MaterialTheme.typography.bodySmall)
+                                Text(failed.reason, style = MaterialTheme.typography.bodyMedium)
+                                if (failed.hostKeyChallenge != null) {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                        Button(onClick = { reviewHostKey = failed.hostKeyChallenge }) {
+                                            Text(if (failed.hostKeyChallenge.changed) "Review New Key" else "Verify Host Key")
+                                        }
+                                    }
+                                } else if (failed.fatal) {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                        TextButton(onClick = onSettings) { Text("Settings") }
+                                        Spacer(Modifier.width(8.dp))
+                                        Button(onClick = { hub?.control?.stop(); hub?.control?.start() }) { Text("Retry") }
+                                    }
+                                } else {
+                                    val hint = if (dev.jwise.rhubarb.ssh.SshEndpoint.isSsh(app.serverUrl)) {
+                                        "Check your network connection and SSH server reachability."
+                                    } else {
+                                        "Check that Tailscale is on, on this phone and the Mac."
+                                    }
+                                    Text(hint, style = MaterialTheme.typography.bodySmall)
+                                }
                             }
                         }
                     }
@@ -675,6 +696,19 @@ fun HomeScreen(onOpen: (String, String) -> Unit, onSettings: () -> Unit, onAddSe
                     colors = androidx.compose.material3.ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(c.action) }
             },
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("Cancel") } },
+        )
+    }
+
+    reviewHostKey?.let { ch ->
+        HostKeyConfirmDialog(
+            challenge = ch,
+            onTrust = {
+                app.sshKeys.pinHostKey(ch.hostKeyId, ch.algorithm, ch.fingerprint)
+                reviewHostKey = null
+                hub?.control?.stop()
+                hub?.control?.start()
+            },
+            onReject = { reviewHostKey = null },
         )
     }
 

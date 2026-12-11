@@ -132,7 +132,7 @@ class TerminalStream(
 
     private fun open(handshake: ByteArray, end: CompletableDeferred<Pair<Int, String>>) {
         val req = Request.Builder()
-            .url("${control.baseUrl}/api/data")
+            .url(RexControl.wsUrl(control.baseUrl, "/api/data"))
             .header("Sec-WebSocket-Protocol", "rex.data.terminal.v1")
             .build()
         var gotWelcome = false

@@ -48,9 +48,12 @@ data class ProgramStatus(
 data class BlockLive(
     val title: String = "",
     val pwd: String? = null,
-    /** The foreground process: its executable name and path. */
+    /** The foreground process: its PID, executable name, path, script (for node/python), and argv0. */
     val processName: String? = null,
     val processPath: String? = null,
+    val processPid: Int? = null,
+    val processScript: String? = null,
+    val processArgv0: String? = null,
     val statuses: Map<String, ProgramStatus> = emptyMap(),
     /** OSC 9;4 progress: 0-100, -1 while busy with no known progress, null when not shown. */
     val progress: Int? = null,
@@ -354,6 +357,9 @@ class RexHub(
                     title, pwd,
                     processName = fg?.get("name")?.jsonPrimitive?.contentOrNull,
                     processPath = fg?.get("path")?.jsonPrimitive?.contentOrNull,
+                    processPid = fg?.get("pid")?.jsonPrimitive?.intOrNull,
+                    processScript = fg?.get("script")?.jsonPrimitive?.contentOrNull,
+                    processArgv0 = fg?.get("argv0")?.jsonPrimitive?.contentOrNull,
                     statuses = statuses,
                 ))
             }
@@ -430,6 +436,9 @@ class RexHub(
                                     it.copy(
                                         processName = fg?.get("name")?.jsonPrimitive?.contentOrNull,
                                         processPath = fg?.get("path")?.jsonPrimitive?.contentOrNull,
+                                        processPid = fg?.get("pid")?.jsonPrimitive?.intOrNull,
+                                        processScript = fg?.get("script")?.jsonPrimitive?.contentOrNull,
+                                        processArgv0 = fg?.get("argv0")?.jsonPrimitive?.contentOrNull,
                                     )
                                 }
                             }

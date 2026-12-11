@@ -129,11 +129,13 @@ fun ChatView(
                 when (item) {
                     is ChatItem.User -> UserBubble(item)
                     is ChatItem.Assistant -> SelectionContainer { Markdown(item.text, Modifier.fillMaxWidth().padding(horizontal = 4.dp)) }
+                    is ChatItem.Thinking -> ThinkingRow(item)
                     is ChatItem.Command -> Text(item.text, style = MaterialTheme.typography.labelLarge, fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.primary, modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
                         textAlign = androidx.compose.ui.text.style.TextAlign.End)
                     is ChatItem.Note -> Text(item.text, style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 4.dp))
+                    is ChatItem.Error -> ErrorBubble(item)
                     is ChatItem.Tools -> ToolsRow(item)
                 }
             }
@@ -186,10 +188,69 @@ private fun ToolsRow(t: ChatItem.Tools) {
 }
 
 @Composable
+private fun ThinkingRow(t: ChatItem.Thinking) {
+    var open by rememberSaveable(t.key) { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.clickable { open = !open }.padding(horizontal = 4.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "Thinking",
+                style = MaterialTheme.typography.labelLarge,
+                fontStyle = FontStyle.Italic,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Icon(
+                Sym.ChevronRight,
+                if (open) "Hide thinking" else "Show thinking",
+                Modifier.size(18.dp).rotate(if (open) 90f else 0f),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        AnimatedVisibility(open) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.fillMaxWidth().padding(start = 4.dp, top = 4.dp),
+            ) {
+                SelectionContainer {
+                    Text(
+                        t.text,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontStyle = FontStyle.Italic,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ErrorBubble(e: ChatItem.Error) {
+    Surface(
+        color = MaterialTheme.colorScheme.errorContainer,
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+    ) {
+        SelectionContainer {
+            Text(
+                e.text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier.padding(12.dp),
+            )
+        }
+    }
+}
+
+@Composable
 private fun ToolCallBox(c: ToolCall) {
     Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(c.summary, style = MaterialTheme.typography.labelLarge, fontFamily = if (c.name == "Bash") FontFamily.Monospace else null,
+            Text(c.summary, style = MaterialTheme.typography.labelLarge, fontFamily = if (c.kind == "command") FontFamily.Monospace else null,
                 maxLines = 4, overflow = TextOverflow.Ellipsis)
             c.result?.takeIf { it.isNotBlank() }?.let { r ->
                 SelectionContainer {

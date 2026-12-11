@@ -47,10 +47,7 @@ object RexUpload {
     private const val CHUNK = 64 * 1024
     private const val MAX_QUEUED = 1L * 1024 * 1024
 
-    // The data protocol asks for uncompressed frames; OkHttp would otherwise deflate large ones.
-    private val http: OkHttpClient by lazy {
-        RexControl.http.newBuilder().minWebSocketMessageToCompress(Long.MAX_VALUE).build()
-    }
+    // Data streams go through RexControl.sockets(..., disableCompression = true) so ssh:// shares the SSH session.
 
     /** Name and size of a content URI; reads it through if the provider doesn't know the size. */
     fun describe(ctx: Context, uri: Uri, mime: String? = null): Item {
@@ -105,8 +102,8 @@ object RexUpload {
     private suspend fun stream(ctx: Context, baseUrl: String, ticket: ByteArray, item: Item, onFraction: (Float) -> Unit) {
         val welcome = CompletableDeferred<Unit>()
         val closed = CompletableDeferred<Pair<Int, String>>()
-        val req = Request.Builder().url("$baseUrl/api/data").header("Sec-WebSocket-Protocol", "rex.data.bytes.v1").build()
-        val ws = http.newWebSocket(req, object : WebSocketListener() {
+        val req = Request.Builder().url(RexControl.wsUrl(baseUrl, "/api/data")).header("Sec-WebSocket-Protocol", "rex.data.bytes.v1").build()
+        val ws = RexControl.sockets(baseUrl, disableCompression = true).newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 webSocket.send((byteArrayOf(0x01) + ticket).toByteString())
             }
