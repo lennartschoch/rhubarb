@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 
 import { repoRootFromModule } from "./lib.mjs";
 
-const ALLOWED_WORKFLOWS = new Set(["ci.yml", "fork-release.yml"]);
+const ALLOWED_WORKFLOWS = new Set(["fork-release.yml"]);
 
 const REQUIRED_FILES = [
   "sidecar/Cargo.toml",

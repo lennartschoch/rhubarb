@@ -33,15 +33,14 @@ Exit codes:
    incoming side is the upstream release.
 2. Keep upstream improvements while preserving all fork features listed in `.fork/README.md`:
    - `sidecar/`, `DESIGN.md`, `.fork/`, `scripts/fork/`, `.agents/skills/fork-sync/`
-   - `.github/workflows/` — keep **only** `ci.yml` and `fork-release.yml`. If upstream adds any
-     non-building workflows (Play Store publish, moderation, CLA, docs deploy, etc.), delete them
-     before committing.
+   - `.github/workflows/` — keep **only** `fork-release.yml`. If upstream adds any other
+     workflows, delete them before committing.
    - `app/build.gradle.kts` — keep upstream's updated `versionCode` and `versionName` on `main`,
      while preserving fork dependencies (`com.github.mwiede:jsch`, `org.bouncycastle:bcprov-jdk18on`,
      `org.bouncycastle:bcpkix-jdk18on`, `org.unifiedpush.android:connector`), `packaging.resources.excludes`,
      `RHUBARB_UPLOAD_KEY_PASSWORD`, and keeping Firebase / Play Services out. If upstream bumps
-     `ndkVersion`, also update `NDK_VERSION` in `.github/workflows/ci.yml` and
-     `.github/workflows/fork-release.yml` (and rebuild `librexterm.so` if `native/` changed).
+     `ndkVersion`, also update `NDK_VERSION` in `.github/workflows/fork-release.yml` (and rebuild
+     `librexterm.so` if `native/` changed).
    - `build.gradle.kts` — preserve the macOS-only `layout.buildDirectory` guard so Linux/CI builds
      write to the standard `build/` directory.
    - `app/src/main/java/dev/jwise/rhubarb/ssh/` and `ui/SshKeySheet.kt` — SSH `dial-stdio`

@@ -47,17 +47,16 @@ Neither command commits a fork version bump to `main`. Pushing a `fork-v*` tag t
 `.github/workflows/fork-release.yml`, which runs `node scripts/fork/apply-version.mjs --version "$FORK_VERSION"`
 before building the APK and `rex-sidecar` binary.
 
-## CI workflows (build-only)
+## CI workflows (release-only)
 
-Only build workflows are kept in `.github/workflows/`:
+Only the fork release build workflow is kept in `.github/workflows/`:
 
 | Workflow | Trigger | What it builds |
 | --- | --- | --- |
-| `ci.yml` | `push` (`main`), `pull_request` | Fork script tests + invariants, `rex-sidecar` (`cargo test` + release build), Ghostty `librexterm.so` + Android unit tests + debug APK |
-| `fork-release.yml` | `push` (`fork-v*`), `workflow_dispatch` | Draft GitHub Release with `rhubarb-fork-<version>-android.apk` (+ `.sha256` + `latest-android.json`) and `rex-sidecar-<version>-linux-x86_64.tar.gz` (+ `.sha256`) |
+| `fork-release.yml` | `push` (`fork-v*`), `workflow_dispatch` | Draft GitHub Release with signed `rhubarb-fork-<version>-android.apk` (+ `.sha256` + `latest-android.json`) and `rex-sidecar-<version>-linux-x86_64.tar.gz` (+ `.sha256`) |
 
-`scripts/fork/verify-fork.mjs` enforces that no non-building upstream workflows sneak into
-`.github/workflows/` during a sync merge.
+`scripts/fork/verify-fork.mjs` enforces that no other workflows sneak into `.github/workflows/`
+during a sync merge.
 
 ### Release workflow outputs
 
@@ -115,7 +114,7 @@ paseo schedule create \
 | `sidecar/` | Rust `rex-sidecar` binary (`stream` NDJSON v1 + `watch-ntfy` UnifiedPush daemon) and systemd unit |
 | `DESIGN.md` | Shared NDJSON v1 protocol, SSH gate, and UnifiedPush design spec |
 | `.fork/`, `scripts/fork/`, `.agents/skills/fork-sync/` | Fork state, versioning, sync/release tooling, and sync skill |
-| `.github/workflows/ci.yml`, `.github/workflows/fork-release.yml` | Build-only CI and fork release pipelines (drop any non-build workflows upstream adds) |
+| `.github/workflows/fork-release.yml` | Release-only build pipeline (drop any other workflows upstream adds) |
 | `app/src/main/java/dev/jwise/rhubarb/ssh/`, `ui/SshKeySheet.kt` | `ssh://` `dial-stdio` multiplexed transport, Ed25519/P-256 keys, SHA-256 host-key pinning |
 | `app/src/main/java/dev/jwise/rhubarb/service/UnifiedPushReceiver.kt` | UnifiedPush-only receiver (`rhubarb://open` deep-links, disables `WatchService`) |
 | `app/src/main/java/dev/jwise/rhubarb/agent/Transcript.kt` | Thin NDJSON v1 consumer spawning `rex-sidecar stream` (do not revert to upstream Perl parser) |
