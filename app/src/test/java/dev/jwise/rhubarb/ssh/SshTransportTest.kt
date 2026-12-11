@@ -101,6 +101,43 @@ class SshTransportTest {
     }
 
     @Test
+    fun httpClientSharesPoolWithoutNanosecondBusySpinAndCleansUpOnClose() {
+        val tunnel = SshTunnel(
+            SshEndpoint("agent", "example.com", 22),
+            object : SshAuthProvider {
+                override fun configureIdentities(jsch: JSch) {}
+                override fun pinnedFingerprint(hostKeyId: String): String? = null
+            },
+        )
+        try {
+            assertTrue("dataHttp should share http's ConnectionPool", tunnel.http.connectionPool === tunnel.dataHttp.connectionPool)
+            assertTrue("dataHttp should share http's Dispatcher", tunnel.http.dispatcher === tunnel.dataHttp.dispatcher)
+
+            // Verify OkHttp's RealConnectionPool keepAliveDurationNs is >= 60s so cleanup() doesn't busy-spin
+            // while WebSockets are in use (1ns caused a 100% CPU futex/hrtimer storm).
+            val pool = tunnel.http.connectionPool
+            val delegateField = pool.javaClass.getDeclaredField("delegate").apply { isAccessible = true }
+            val realPool = delegateField.get(pool)!!
+            val keepAliveField = realPool.javaClass.getDeclaredField("keepAliveDurationNs").apply { isAccessible = true }
+            val keepAliveNs = keepAliveField.getLong(realPool)
+            val maxIdleField = realPool.javaClass.getDeclaredField("maxIdleConnections").apply { isAccessible = true }
+            val maxIdle = maxIdleField.getInt(realPool)
+
+            assertEquals("Idle SSH exec channels must not be pooled", 0, maxIdle)
+            assertTrue(
+                "keepAliveDurationNs must be >= 60s to avoid OkHttp TaskRunner busy-spin, was ${keepAliveNs}ns",
+                keepAliveNs >= java.util.concurrent.TimeUnit.SECONDS.toNanos(60),
+            )
+        } finally {
+            tunnel.close()
+        }
+        assertTrue(
+            "SshTunnel.close() should shut down OkHttp dispatcher executor",
+            tunnel.http.dispatcher.executorService.isShutdown,
+        )
+    }
+
+    @Test
     fun hostKeyPinningFailsClosedAgainstLiveGateWhenEnabled() {
         // Optional live host-key handshake check against rex.lennart.codes:2297 (1 connection total,
         // disconnects before authentication so zero MaxAuthTries are consumed).

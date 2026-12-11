@@ -74,11 +74,29 @@ class SshTunnel(
             "if [ -x \"\$p\" ]; then exec \"\$p\" __internal dial-stdio; fi; done; " +
             "echo \"rex was not found on this machine\" >&2; exit 127"
 
+    private val httpLazy = lazy {
+        OkHttpClient.Builder()
+            .socketFactory(TunnelSocketFactory())
+            // Never pool closed exec channels; each WebSocket owns one fresh dial-stdio channel.
+            // Keep keepAliveDuration at minutes (never nanoseconds): OkHttp's RealConnectionPool
+            // cleanup loop returns keepAliveDurationNs while connections are in use, so 1ns
+            // creates a 100% CPU busy-spin on futex/hrtimers.
+            .connectionPool(ConnectionPool(0, 5, TimeUnit.MINUTES))
+            .pingInterval(30, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .connectTimeout(connectTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
+            .build()
+    }
+
     /** OkHttpClient for control & terminal WebSockets over this shared SSH session. */
-    val http: OkHttpClient by lazy { buildHttpClient(disableCompression = false) }
+    val http: OkHttpClient by httpLazy
 
     /** OkHttpClient for uncompressed `rex.data.bytes.v1` uploads/downloads over this shared SSH session. */
-    val dataHttp: OkHttpClient by lazy { buildHttpClient(disableCompression = true) }
+    val dataHttp: OkHttpClient by lazy {
+        http.newBuilder()
+            .minWebSocketMessageToCompress(Long.MAX_VALUE)
+            .build()
+    }
 
     fun lastFailure(): SshTransportException? = lastTransportError
 
@@ -86,25 +104,17 @@ class SshTunnel(
         lastTransportError = null
     }
 
-    private fun buildHttpClient(disableCompression: Boolean): OkHttpClient {
-        val b = OkHttpClient.Builder()
-            .socketFactory(TunnelSocketFactory())
-            // Never pool closed exec channels; each WebSocket owns one fresh dial-stdio channel.
-            .connectionPool(ConnectionPool(0, 1, TimeUnit.NANOSECONDS))
-            .pingInterval(30, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.MILLISECONDS)
-            .connectTimeout(connectTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
-        if (disableCompression) {
-            b.minWebSocketMessageToCompress(Long.MAX_VALUE)
-        }
-        return b.build()
-    }
-
     fun close() {
         closed = true
         synchronized(sessionLock) {
             runCatching { session?.disconnect() }
             session = null
+        }
+        if (httpLazy.isInitialized()) {
+            val client = httpLazy.value
+            runCatching { client.dispatcher.cancelAll() }
+            runCatching { client.connectionPool.evictAll() }
+            runCatching { client.dispatcher.executorService.shutdown() }
         }
     }
 
@@ -211,9 +221,9 @@ class SshTunnel(
             // Strictly publickey only: never waste MaxAuthTries on password/keyboard-interactive.
             s.setConfig("PreferredAuthentications", "publickey")
             s.setConfig("MaxAuthTries", "1")
+            // serverAliveInterval configures socket read timeout for keepalives; connect(connectTimeoutMs) bounds connect.
             s.serverAliveInterval = 20_000
             s.serverAliveCountMax = 3
-            s.timeout = connectTimeoutMs
 
             try {
                 s.connect(connectTimeoutMs)
