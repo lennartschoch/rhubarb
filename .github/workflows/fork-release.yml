@@ -1,0 +1,347 @@
+name: Fork Release
+
+# Fork releases are cut from main via:
+#   node scripts/fork/sync-upstream.mjs --push
+#   node scripts/fork/cut-release.mjs --push
+#
+# Both commands tag `fork-v<base>-fork.<n>` without committing a fork version bump
+# to main. Each build job stamps the fork version at build time via
+# `scripts/fork/apply-version.mjs`, builds the Android APK and Linux x86_64
+# rex-sidecar binary, and attaches them to a draft GitHub Release. The release is
+# published only when both builds succeed.
+
+on:
+  push:
+    tags:
+      - "fork-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing fork tag to build (e.g. fork-v0.21.0-fork.1)"
+        required: true
+        type: string
+
+concurrency:
+  group: fork-release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  SOURCE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  NODE_VERSION: "24"
+  JAVA_VERSION: "21"
+  ZIG_VERSION: "0.17.1"
+  NDK_VERSION: "29.0.14206865"
+
+jobs:
+  create-release:
+    name: Create draft release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.SOURCE_TAG }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Resolve fork release
+        shell: bash
+        run: node scripts/fork/release-env.mjs --tag "$SOURCE_TAG" | tee -a "$GITHUB_ENV"
+
+      - name: Verify fork versioning and invariants
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test scripts/fork/version-utils.test.mjs scripts/fork/lib.test.mjs
+          node scripts/fork/verify-fork.mjs
+          node scripts/fork/check-version-order.mjs --tag "$SOURCE_TAG"
+
+      - name: Create or reuse draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "$FORK_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$FORK_TAG" --repo "$GITHUB_REPOSITORY" --draft \
+              --title "Rhubarb Fork $FORK_VERSION"
+            exit 0
+          fi
+          args=(
+            release create "$FORK_TAG"
+            --repo "$GITHUB_REPOSITORY"
+            --draft
+            --title "Rhubarb Fork $FORK_VERSION"
+            --generate-notes
+          )
+          if [[ -n "${PREVIOUS_FORK_TAG:-}" ]]; then
+            args+=(--notes-start-tag "$PREVIOUS_FORK_TAG")
+          fi
+          if [[ "${FORK_IS_PRERELEASE}" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+          gh "${args[@]}"
+
+  android:
+    name: Android APK
+    needs: [create-release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.SOURCE_TAG }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Resolve fork release
+        shell: bash
+        run: node scripts/fork/release-env.mjs --tag "$SOURCE_TAG" >> "$GITHUB_ENV"
+
+      - name: Apply fork version
+        run: node scripts/fork/apply-version.mjs --version "$FORK_VERSION"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Configure Android SDK and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+          sdkmanager_bin="$(find "$sdk_root/cmdline-tools" -name sdkmanager -type f | head -1)"
+          test -n "$sdkmanager_bin"
+          dirname "$sdkmanager_bin" >> "$GITHUB_PATH"
+          yes | "$sdkmanager_bin" --licenses >/dev/null || true
+          "$sdkmanager_bin" \
+            "platforms;android-37.0" \
+            "build-tools;37.0.0" \
+            "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$sdk_root/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Cache Zig packages and build output
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/rexterm-zig
+          key: ${{ runner.os }}-zig-${{ env.ZIG_VERSION }}-${{ env.NDK_VERSION }}-${{ hashFiles('native/build.zig', 'native/build.zig.zon') }}
+          restore-keys: ${{ runner.os }}-zig-${{ env.ZIG_VERSION }}-
+
+      - name: Build Ghostty JNI library (librexterm.so)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export REXTERM_CACHE="$HOME/.cache/rexterm-zig"
+          ./scripts/build-native.sh
+          test -f app/src/main/jniLibs/arm64-v8a/librexterm.so
+          test -f app/src/main/jniLibs/x86_64/librexterm.so
+
+      - name: Cache Gradle wrapper and dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/wrapper/dists
+            ~/.gradle/caches
+          key: ${{ runner.os }}-gradle-${{ hashFiles('build.gradle.kts', 'app/build.gradle.kts', 'gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: ${{ runner.os }}-gradle-
+
+      - name: Test and build release APK
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::$name is not set. A release without a stable signing key cannot be upgraded in place."
+              exit 1
+            fi
+          done
+          keystore_path="$RUNNER_TEMP/fork.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore_path"
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon \
+            "-PRHUBARB_UPLOAD_STORE_FILE=$keystore_path" \
+            "-PRHUBARB_UPLOAD_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" \
+            "-PRHUBARB_UPLOAD_KEY_ALIAS=$ANDROID_KEY_ALIAS" \
+            "-PRHUBARB_UPLOAD_KEY_PASSWORD=$ANDROID_KEY_PASSWORD"
+
+      - name: Verify APK contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=app/build/outputs/apk/release/app-release.apk
+          test -f "$apk"
+          if ! unzip -Z1 "$apk" | grep -qx 'lib/arm64-v8a/librexterm.so'; then
+            echo "::error::$apk is missing lib/arm64-v8a/librexterm.so"
+            exit 1
+          fi
+          classes="$(mktemp)"
+          for entry in $(unzip -Z1 "$apk" | grep '\.dex$'); do
+            unzip -p "$apk" "$entry" >> "$classes"
+          done
+          failed=0
+          for marker in \
+            Lcom/google/firebase/FirebaseInitProvider \
+            Lcom/google/android/gms/common/GoogleApiAvailability; do
+            if grep -aqF "$marker" "$classes"; then
+              echo "::error::$apk unexpectedly contains $marker"
+              failed=1
+            fi
+          done
+          rm -f "$classes"
+          exit "$failed"
+
+      - name: Package and upload Android assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          apk="rhubarb-fork-${FORK_VERSION}-android.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$apk"
+          sha256sum "$apk" | tee "$apk.sha256"
+          node -e '
+            const fs = require("node:fs");
+            const [apk, tag, version, versionCode, repo] = process.argv.slice(1);
+            fs.writeFileSync("latest-android.json", JSON.stringify({
+              version,
+              versionCode: Number(versionCode),
+              tag,
+              url: `https://github.com/${repo}/releases/download/${tag}/${apk}`,
+            }, null, 2) + "\n");
+          ' "$apk" "$FORK_TAG" "$FORK_VERSION" "$FORK_VERSION_CODE" "$GITHUB_REPOSITORY"
+          gh release upload "$FORK_TAG" "$apk" "$apk.sha256" latest-android.json --clobber --repo "$GITHUB_REPOSITORY"
+
+  sidecar:
+    name: Sidecar (Linux x86_64)
+    needs: [create-release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.SOURCE_TAG }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Resolve fork release
+        shell: bash
+        run: node scripts/fork/release-env.mjs --tag "$SOURCE_TAG" >> "$GITHUB_ENV"
+
+      - name: Apply fork version
+        run: node scripts/fork/apply-version.mjs --version "$FORK_VERSION"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sidecar
+
+      - name: Test and build sidecar
+        run: |
+          cargo test --manifest-path sidecar/Cargo.toml --locked
+          cargo build --manifest-path sidecar/Cargo.toml --release --locked
+          ./sidecar/target/release/rex-sidecar --version
+
+      - name: Package and upload sidecar tarball
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          pkg="rex-sidecar-${FORK_VERSION}-linux-x86_64"
+          stage="$RUNNER_TEMP/$pkg"
+          mkdir -p "$stage"
+          install -m 0755 sidecar/target/release/rex-sidecar "$stage/rex-sidecar"
+          install -m 0644 sidecar/deploy/rex-sidecar-ntfy.service "$stage/rex-sidecar-ntfy.service"
+          cat > "$stage/install.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          dir="$(cd "$(dirname "$0")" && pwd)"
+          bin_dir="${1:-$HOME/.local/bin}"
+          unit_dir="$HOME/.config/systemd/user"
+          mkdir -p "$bin_dir" "$unit_dir"
+          install -m 0755 "$dir/rex-sidecar" "$bin_dir/rex-sidecar"
+          if [[ ! -f "$unit_dir/rex-sidecar-ntfy.service" ]]; then
+            install -m 0644 "$dir/rex-sidecar-ntfy.service" "$unit_dir/rex-sidecar-ntfy.service"
+            echo "Installed $unit_dir/rex-sidecar-ntfy.service (configure endpoint before enabling)."
+          else
+            echo "Kept existing $unit_dir/rex-sidecar-ntfy.service."
+          fi
+          echo "Installed $bin_dir/rex-sidecar ($("$bin_dir/rex-sidecar" --version))."
+          EOF
+          chmod +x "$stage/install.sh"
+          tarball="${pkg}.tar.gz"
+          tar -C "$stage" -czf "$tarball" rex-sidecar rex-sidecar-ntfy.service install.sh
+          sha256sum "$tarball" | tee "$tarball.sha256"
+          gh release upload "$FORK_TAG" "$tarball" "$tarball.sha256" --clobber --repo "$GITHUB_REPOSITORY"
+
+  finalize:
+    name: Publish release
+    needs: [create-release, android, sidecar]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.SOURCE_TAG }}
+          fetch-depth: 0
+          sparse-checkout: |
+            .fork
+            scripts/fork
+
+      - name: Fail if any build job failed
+        shell: bash
+        env:
+          ANDROID: ${{ needs.android.result }}
+          SIDECAR: ${{ needs.sidecar.result }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for job in ANDROID SIDECAR; do
+            if [[ "${!job}" != "success" ]]; then
+              echo "::error::$job did not succeed (${!job})."
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+      - name: Publish draft release
+        if: ${{ success() }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          eval "$(node scripts/fork/release-env.mjs --tag "$SOURCE_TAG")"
+          edit_args=(--draft=false --title "Rhubarb Fork $FORK_VERSION")
+          if [[ "${FORK_IS_PRERELEASE}" == "true" ]]; then
+            edit_args+=(--prerelease)
+          else
+            edit_args+=(--latest)
+          fi
+          gh release edit "$FORK_TAG" --repo "$GITHUB_REPOSITORY" "${edit_args[@]}"
+          gh release view "$FORK_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'
