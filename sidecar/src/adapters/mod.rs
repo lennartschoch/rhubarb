@@ -129,11 +129,36 @@ pub fn read_proc_info(pid: u32) -> Option<(String, String)> {
                 .join(" ")
         })
         .unwrap_or_default();
-    if comm.is_empty() && cmdline.is_empty() {
-        None
-    } else {
-        Some((comm, cmdline))
+    if !comm.is_empty() || !cmdline.is_empty() {
+        return Some((comm, cmdline));
     }
+
+    #[cfg(target_os = "macos")]
+    {
+        let pid_str = pid.to_string();
+        let comm = std::process::Command::new("ps")
+            .args(["-p", &pid_str, "-o", "comm="])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                let raw = String::from_utf8_lossy(&o.stdout);
+                basename(raw.trim()).to_ascii_lowercase()
+            })
+            .unwrap_or_default();
+        let cmdline = std::process::Command::new("ps")
+            .args(["-p", &pid_str, "-o", "args="])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !comm.is_empty() || !cmdline.is_empty() {
+            return Some((comm, cmdline));
+        }
+    }
+
+    None
 }
 
 pub fn file_mtime(path: &Path) -> Option<SystemTime> {

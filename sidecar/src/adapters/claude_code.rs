@@ -40,7 +40,14 @@ fn find_session_by_pid(home: &Path, pid: u32) -> Option<(String, PathBuf)> {
 }
 
 fn is_pid_alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    if pid == 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 fn find_active_session_for_cwd(home: &Path, cwd: &Path) -> Option<(String, PathBuf)> {

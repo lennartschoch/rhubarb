@@ -412,7 +412,7 @@ async fn run_once(
         "api_revision": API_REVISION,
         "client": {
             "kind": "cli",
-            "platform": "linux",
+            "platform": std::env::consts::OS,
             "name": "rex-sidecar",
             "version": env!("CARGO_PKG_VERSION"),
             "label": "watch-ntfy"

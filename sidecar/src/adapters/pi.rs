@@ -24,18 +24,38 @@ pub fn encode_cwd(cwd: &Path) -> String {
 fn find_session_by_pid(home: &Path, pid: u32) -> Option<PathBuf> {
     let sessions_root = home.join(".pi/agent/sessions");
     // 1. Check /proc/<pid>/cmdline for explicit --session <path>
-    if let Ok(bytes) = std::fs::read(format!("/proc/{pid}/cmdline")) {
-        let args: Vec<String> = bytes
+    let args: Vec<String> = if let Ok(bytes) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+        bytes
             .split(|&b| b == 0)
             .filter(|s| !s.is_empty())
             .map(|s| String::from_utf8_lossy(s).into_owned())
-            .collect();
-        for w in args.windows(2) {
-            if w[0] == "--session" || w[0] == "-s" {
-                let p = PathBuf::from(&w[1]);
-                if p.is_file() {
-                    return Some(p);
-                }
+            .collect()
+    } else {
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "args="])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .split_whitespace()
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Vec::new()
+        }
+    };
+    for w in args.windows(2) {
+        if w[0] == "--session" || w[0] == "-s" {
+            let p = PathBuf::from(&w[1]);
+            if p.is_file() {
+                return Some(p);
             }
         }
     }
