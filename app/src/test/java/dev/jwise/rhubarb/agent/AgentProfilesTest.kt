@@ -63,6 +63,88 @@ class AgentProfilesTest {
         assertTrue(AgentProfiles.codex.read(listOf("• Working (3s • esc to interrupt)", "  GPT-6-Luna default · ~/x")).working)
     }
 
+    @Test fun piFootersAndProfile() {
+        val wide = listOf(
+            "~/workspace/rhubarb (main)",
+            "0.0%/1.0M (auto)                                                   (inference-server) osmos35b • low",
+        )
+        AgentProfiles.pi.read(wide).let {
+            assertEquals("inference-server", it.provider)
+            assertEquals("osmos35b", it.model)
+            assertEquals("low", it.effort)
+            assertEquals("0.0%/1.0M", it.contextUsage)
+            assertFalse(it.working)
+        }
+
+        val thinkingOff = listOf(
+            "~/workspace/rhubarb (main)",
+            "12.4%/256K (auto)                                          (inference-server) osmos35b • thinking off",
+        )
+        AgentProfiles.pi.read(thinkingOff).let {
+            assertEquals("inference-server", it.provider)
+            assertEquals("osmos35b", it.model)
+            assertEquals("off", it.effort)
+            assertEquals("12.4%/256K", it.contextUsage)
+        }
+
+        val noReasoning = listOf(
+            "~/workspace/rhubarb (main)",
+            "0.0%/33k (auto)                                                       (inference-server) gemma-4-e4b",
+        )
+        AgentProfiles.pi.read(noReasoning).let {
+            assertEquals("inference-server", it.provider)
+            assertEquals("gemma-4-e4b", it.model)
+            assertNull(it.effort)
+            assertEquals("0.0%/33k", it.contextUsage)
+        }
+
+        val narrow = listOf(
+            "~/workspace/rhubarb (main)",
+            "0.0%/1.0M (auto)                osmos35b • high",
+        )
+        AgentProfiles.pi.read(narrow).let {
+            assertNull(it.provider)
+            assertEquals("osmos35b", it.model)
+            assertEquals("high", it.effort)
+        }
+
+        val routed = listOf(
+            "~/workspace/rhubarb (main)",
+            "5.1%/1M (auto)                             (openrouter) auto → claude-opus-5-5 • xhigh",
+        )
+        AgentProfiles.pi.read(routed).let {
+            assertEquals("openrouter", it.provider)
+            assertEquals("auto", it.model)
+            assertEquals("xhigh", it.effort)
+        }
+
+        val truncatedPhone = listOf(
+            "/tmp/pi-ui-e2e-v2 • Architecture Brainstorm",
+            "↑1.2k ↓320 $0.004 0.2%/1.0M (auto)  deepseek-v4-pro •",
+        )
+        AgentProfiles.pi.read(truncatedPhone).let {
+            assertNull(it.provider)
+            assertEquals("deepseek-v4-pro", it.model)
+            assertNull(it.effort)
+            assertEquals("0.2%/1.0M", it.contextUsage)
+        }
+
+        val truncatedMidWord = listOf(
+            "/tmp/pi-ui-e2e-v2 • Architecture Brainstorm",
+            "↑1.2k ↓320 $0.004 0.2%/1.0M (auto)  deepseek-v4-pro • hi",
+        )
+        AgentProfiles.pi.read(truncatedMidWord).let {
+            assertEquals("deepseek-v4-pro", it.model)
+            assertNull(it.effort)
+        }
+
+        assertNull(AgentProfiles.pi.modeKey)
+        assertTrue(AgentProfiles.pi.pasteCommands)
+        assertEquals("/thinking", AgentProfiles.pi.effortCommand)
+        assertTrue("/tree" in AgentProfiles.pi.terminalCommands)
+        assertTrue("/resume" in AgentProfiles.pi.terminalCommands)
+    }
+
     @Test fun profilesByProgramName() {
         for (n in listOf("Claude Code", "Antigravity", "Pi", "Codex", "OpenCode", "Copilot CLI", "Gemini CLI")) assertNotNull(n, AgentProfiles.forProgram(n))
         assertNull(AgentProfiles.forProgram("zsh"))

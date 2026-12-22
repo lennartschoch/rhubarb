@@ -1,0 +1,8 @@
+ ▀▀█  v1.10.0
+ █▀ █ escape interrupt · ctrl+c/ctrl+d
+ clear/exit · / commands · ! bash · ctrl+o
+──────────────────────────────────────────────
+
+──────────────────────────────────────────────
+~/workspace/rhubarb (main)
+0.0%/1.0M (auto)                osmos35b • low

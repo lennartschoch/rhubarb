@@ -1,0 +1,12 @@
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ Trust project folder?
+ /home/agent/workspace/rhubarb
+ This allows pi to load .pi settings and resources, install missing project packages, and execute
+ project extensions.
+ → Trust
+   Trust parent folder (/home/agent/workspace)
+   Trust (this session only)
+   Do not trust
+   Do not trust (this session only)
+ ↑↓ navigate  enter select  escape/ctrl+c cancel
+────────────────────────────────────────────────────────────────────────────────────────────────────

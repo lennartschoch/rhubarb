@@ -7,6 +7,9 @@ use rex_sidecar::adapters::antigravity::{AntigravityAdapter, AntigravityParser};
 use rex_sidecar::adapters::claude_code::{ClaudeCodeAdapter, ClaudeCodeParser, encode_cwd as claude_encode_cwd};
 use rex_sidecar::adapters::pi::{PiAdapter, PiParser, encode_cwd as pi_encode_cwd};
 use rex_sidecar::adapters::{AgentAdapter, ResolveContext, TranscriptParser};
+use rex_sidecar::pi_config::{
+    apply_pi_settings_patch, collect_pi_config, parse_list_models_output, supported_thinking_levels,
+};
 use rex_sidecar::protocol::{EventPayload, MessageRole, PromptKind, ResetReason, ToolKind};
 use rex_sidecar::tailer::{JsonlTailer, PollOutcome};
 use rex_sidecar::watch_ntfy::{AlertTracker, WatchNtfyConfig};
@@ -226,6 +229,217 @@ fn pi_fixture_parses_messages_tools_errors_and_compaction() {
         e,
         EventPayload::Message { role: MessageRole::Assistant, text, .. } if text == "Tests are green."
     )));
+    // Provider + modelId and thinking level emitted via Status
+    assert!(events.iter().any(|e| matches!(
+        e,
+        EventPayload::Status { model: Some(m), effort: Some(eff), .. }
+            if m == "inference-server/qwen4-35b-a3b" && eff == "medium"
+    )));
+}
+
+#[tokio::test]
+async fn pi_config_parses_catalog_thinking_levels_and_patches_settings_safely() {
+    // 1. Parse `pi --list-models` tabular output
+    let table = "\
+provider          model                context  max-out  thinking  images
+deepseek          deepseek-v4-pro      1M       384K     yes       no
+inference-server  gemma-4-e4b          32.8K    4.1K     no        no
+inference-server  osmos35b             1.0M     131.1K   yes       yes
+";
+    let parsed = parse_list_models_output(table);
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed[0].provider, "deepseek");
+    assert_eq!(parsed[0].id, "deepseek-v4-pro");
+    assert!(parsed[0].reasoning);
+    assert!(!parsed[0].images);
+    assert!(!parsed[1].reasoning);
+    assert_eq!(parsed[1].thinking_levels, vec!["off"]);
+
+    // 2. Exact thinking level rules matching @earendil-works/pi-ai
+    let map_val = json!({"minimal": null, "low": null, "medium": null, "high": "high", "max": "max"});
+    assert_eq!(
+        supported_thinking_levels(true, map_val.as_object(), true),
+        vec!["off", "high", "max"]
+    );
+    assert_eq!(
+        supported_thinking_levels(true, None, true),
+        vec!["off", "minimal", "low", "medium", "high"]
+    );
+    assert_eq!(
+        supported_thinking_levels(true, None, false),
+        vec!["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(supported_thinking_levels(false, None, true), vec!["off"]);
+
+    // 3. collect_pi_config merges global + project settings, local models, and active session state
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let agent_dir = home.join(".pi/agent");
+    let cwd = home.join("workspace/demo");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(cwd.join(".pi")).unwrap();
+
+    fs::write(
+        agent_dir.join("settings.json"),
+        json!({
+            "packages": ["npm:pi-subagents"],
+            "defaultProvider": "inference-server",
+            "defaultModel": "osmos35b",
+            "defaultThinkingLevel": "low",
+            "compaction": {
+                "enabled": true,
+                "modelOverrides": { "inference-server/osmos35b": { "reserveTokens": 65536 } }
+            },
+            "steeringMode": "one-at-a-time",
+            "subagents": { "keepMe": true }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        cwd.join(".pi/settings.json"),
+        json!({ "steeringMode": "all" }).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("models.json"),
+        json!({
+            "providers": {
+                "inference-server": {
+                    "models": [
+                        {
+                            "id": "osmos35b",
+                            "name": "Osmos 35B",
+                            "reasoning": true,
+                            "input": ["text", "image"],
+                            "contextWindow": 1048576,
+                            "maxTokens": 131072,
+                            "thinkingLevelMap": { "xhigh": "xhigh", "max": "xhigh" }
+                        },
+                        {
+                            "id": "gemma-4-e4b",
+                            "name": "Gemma 4 E4B",
+                            "reasoning": false,
+                            "input": ["text"],
+                            "contextWindow": 32768,
+                            "maxTokens": 4096
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let sess_dir = agent_dir.join("sessions").join(pi_encode_cwd(&cwd));
+    fs::create_dir_all(&sess_dir).unwrap();
+    fs::write(
+        sess_dir.join("2026-12-22_s1.jsonl"),
+        format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"s1\",\"cwd\":\"{}\"}}\n\
+             {{\"type\":\"model_change\",\"provider\":\"inference-server\",\"modelId\":\"osmos35b\"}}\n\
+             {{\"type\":\"thinking_level_change\",\"thinkingLevel\":\"high\"}}\n\
+             {{\"type\":\"session_info\",\"name\":\"Sprint Polish\"}}\n\
+             {{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"Fix the parser\"}}}}\n\
+             {{\"type\":\"message\",\"message\":{{\"role\":\"assistant\",\"provider\":\"inference-server\",\"model\":\"osmos35b\",\"content\":[{{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"read\",\"arguments\":{{}}}}],\"usage\":{{\"input\":1000,\"output\":250,\"cacheRead\":3000,\"cacheWrite\":0,\"cost\":{{\"total\":0.0125}}}}}}}}\n",
+            cwd.display()
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(agent_dir.join("prompts")).unwrap();
+    fs::write(
+        agent_dir.join("prompts/review.md"),
+        "---\ndescription: Quick PR review\nargument-hint: \"<branch>\"\n---\nReview the diff.\n",
+    )
+    .unwrap();
+    fs::create_dir_all(agent_dir.join("skills/testing")).unwrap();
+    fs::write(
+        agent_dir.join("skills/testing/SKILL.md"),
+        "---\nname: testing\ndescription: Run thorough tests\n---\nInstructions.\n",
+    )
+    .unwrap();
+
+    let snap = collect_pi_config(home, Some(&cwd), None, false).await;
+    assert_eq!(snap.models.len(), 2);
+    assert_eq!(snap.settings.default_provider.as_deref(), Some("inference-server"));
+    assert_eq!(snap.settings.steering_mode, "all"); // project override applied
+    assert_eq!(snap.current_provider.as_deref(), Some("inference-server"));
+    assert_eq!(snap.current_model.as_deref(), Some("osmos35b"));
+    assert_eq!(snap.current_thinking.as_deref(), Some("high"));
+    assert_eq!(snap.session_name.as_deref(), Some("Sprint Polish"));
+    let osmos = snap.models.iter().find(|m| m.id == "osmos35b").unwrap();
+    assert_eq!(osmos.thinking_levels.len(), 7);
+    assert!(osmos.images);
+
+    // Session stats & recent sessions & discovered prompts/skills
+    let stats = snap.session_stats.as_ref().unwrap();
+    assert_eq!(stats.user_messages, 1);
+    assert_eq!(stats.assistant_messages, 1);
+    assert_eq!(stats.tool_calls, 1);
+    assert_eq!(stats.total_tokens, 4250);
+    assert_eq!(stats.cache_hit_percent, Some(75.0));
+    assert!((stats.cost_usd - 0.0125).abs() < 1e-6);
+    assert_eq!(snap.recent_sessions.len(), 1);
+    assert!(snap.recent_sessions[0].is_current);
+    assert_eq!(snap.recent_sessions[0].preview.as_deref(), Some("Fix the parser"));
+    assert!(snap.commands.iter().any(|c| c.command == "/review" && c.kind == "prompt" && c.argument_hint.as_deref() == Some("<branch>")));
+    assert!(snap.commands.iter().any(|c| c.command == "/skill:testing" && c.kind == "skill"));
+
+    // 4. Patch settings atomically while preserving unrelated keys & nested objects
+    let updated = apply_pi_settings_patch(
+        &agent_dir,
+        &json!({
+            "auto_compact": false,
+            "follow_up_mode": "all",
+            "hide_thinking_block": true,
+            "default_thinking_level": "xhigh",
+            "quiet_startup": "header",
+            "show_terminal_progress": true,
+            "enabled_models": ["inference-server/osmos35b", "deepseek/deepseek-v4-pro"],
+            "model_thinking_levels": {
+                "inference-server/osmos35b": "high",
+                "deepseek/deepseek-v4-pro": "max"
+            }
+        }),
+    )
+    .unwrap();
+    assert!(!updated.auto_compact);
+    assert_eq!(updated.follow_up_mode, "all");
+    assert!(updated.hide_thinking_block);
+    assert_eq!(updated.default_thinking_level, "xhigh");
+    assert_eq!(updated.quiet_startup, "header");
+    assert!(updated.show_terminal_progress);
+    assert_eq!(updated.enabled_models, vec!["inference-server/osmos35b", "deepseek/deepseek-v4-pro"]);
+    assert_eq!(updated.model_thinking_levels.get("deepseek/deepseek-v4-pro").map(String::as_str), Some("max"));
+
+    // Clear one per-model override and clear enabled_models
+    let cleared = apply_pi_settings_patch(
+        &agent_dir,
+        &json!({
+            "enabled_models": [],
+            "model_thinking_levels": { "deepseek/deepseek-v4-pro": null }
+        }),
+    )
+    .unwrap();
+    assert!(cleared.enabled_models.is_empty());
+    assert!(!cleared.model_thinking_levels.contains_key("deepseek/deepseek-v4-pro"));
+    assert_eq!(cleared.model_thinking_levels.get("inference-server/osmos35b").map(String::as_str), Some("high"));
+
+    let disk: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(agent_dir.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(disk["packages"][0], "npm:pi-subagents");
+    assert_eq!(disk["subagents"]["keepMe"], true);
+    assert_eq!(
+        disk["compaction"]["modelOverrides"]["inference-server/osmos35b"]["reserveTokens"],
+        65536
+    );
+    assert_eq!(disk["compaction"]["enabled"], false);
+    assert_eq!(disk["quietStartup"], "header");
+
+    // 5. Reject invalid keys and enum values cleanly without mutating disk
+    assert!(apply_pi_settings_patch(&agent_dir, &json!({"unknown_key": true})).is_err());
+    assert!(apply_pi_settings_patch(&agent_dir, &json!({"steering_mode": "invalid"})).is_err());
 }
 
 #[test]

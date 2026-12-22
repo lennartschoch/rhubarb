@@ -138,6 +138,11 @@ pub enum EventPayload {
         #[serde(skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
     },
+    /// Optional agent-specific configuration snapshot (e.g., Pi available models & settings).
+    /// Older clients ignore unknown v1 event types cleanly.
+    PiConfig {
+        config: Value,
+    },
 }
 
 /// One serialized NDJSON v1 frame written to stdout.

@@ -1,0 +1,13 @@
+────────────────────────────────────────────────────────────────────────────────────────────────────
+
+ Choose deployment target
+
+ → Staging
+   Production
+   Cancel
+
+ ↑↓ navigate  enter select  escape/ctrl+c cancel
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+~/workspace/rhubarb (main)
+18.2%/1.0M (auto)                                                  (inference-server) osmos35b • low

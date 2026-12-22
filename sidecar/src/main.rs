@@ -1,9 +1,16 @@
+use std::io::{self, Write};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use rex_sidecar::stream::{StreamConfig, run_stream};
+use rex_sidecar::pi_config::{
+    apply_pi_settings_patch, collect_pi_config, pi_agent_dir, settings_patch_response,
+};
+use rex_sidecar::stream::{
+    StreamConfig, configure_tty_if_needed, run_stream, wait_for_ready_signal,
+};
 use rex_sidecar::watch_ntfy::{WatchNtfyConfig, run_watch_ntfy};
 
 #[derive(Debug, Parser)]
@@ -79,6 +86,27 @@ enum Command {
         #[arg(long, default_value_t = false)]
         no_program: bool,
     },
+    /// Inspect Pi's available models, current settings, and active session metadata as one JSON line.
+    PiConfig {
+        /// Working directory of the target Pi pane (optional, resolves project settings & session).
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Foreground Pi PID (optional, 0 = unknown).
+        #[arg(long)]
+        pid: Option<u32>,
+        /// Wait for a single newline/CR on stdin before emitting JSON (Rex detached block handshake).
+        #[arg(long, default_value_t = false)]
+        wait_ready: bool,
+    },
+    /// Atomically patch allowlisted settings in ~/.pi/agent/settings.json and return updated settings JSON.
+    PiSet {
+        /// JSON object with settings keys to update (e.g. '{"auto_compact":true,"steering_mode":"all"}').
+        #[arg(long)]
+        json: String,
+        /// Wait for a single newline/CR on stdin before emitting JSON (Rex detached block handshake).
+        #[arg(long, default_value_t = false)]
+        wait_ready: bool,
+    },
 }
 
 #[tokio::main]
@@ -137,6 +165,52 @@ async fn main() -> Result<()> {
                 notify_program: !no_program,
             })
             .await
+        }
+        Command::PiConfig {
+            cwd,
+            pid,
+            wait_ready,
+        } => {
+            configure_tty_if_needed();
+            if wait_ready {
+                wait_for_ready_signal(Duration::from_secs(30)).await?;
+            }
+            let home_dir = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/home/agent"));
+            let snap = collect_pi_config(&home_dir, cwd.as_deref(), pid.filter(|&p| p > 0), true).await;
+            let line = serde_json::to_string(&snap)?;
+            let mut out = io::stdout().lock();
+            if wait_ready {
+                out.write_all(b"\n")?;
+            }
+            out.write_all(line.as_bytes())?;
+            out.write_all(b"\n")?;
+            out.flush()?;
+            Ok(())
+        }
+        Command::PiSet { json, wait_ready } => {
+            configure_tty_if_needed();
+            if wait_ready {
+                wait_for_ready_signal(Duration::from_secs(30)).await?;
+            }
+            let home_dir = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/home/agent"));
+            let agent_dir = pi_agent_dir(&home_dir);
+            let parsed = serde_json::from_str::<serde_json::Value>(&json)
+                .map_err(|e| anyhow::anyhow!("Invalid JSON patch: {e}"));
+            let result = parsed.and_then(|v| apply_pi_settings_patch(&agent_dir, &v));
+            let resp = settings_patch_response(result);
+            let line = serde_json::to_string(&resp)?;
+            let mut out = io::stdout().lock();
+            if wait_ready {
+                out.write_all(b"\n")?;
+            }
+            out.write_all(line.as_bytes())?;
+            out.write_all(b"\n")?;
+            out.flush()?;
+            Ok(())
         }
     }
 }

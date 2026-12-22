@@ -1,0 +1,6 @@
+Let me check the configuration files.
+── ⠋ Working (escape to interrupt) ─────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+~/workspace/rhubarb (main)
+12.4%/1.0M (auto)                                                   (melious) kimi-k3 • high

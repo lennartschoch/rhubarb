@@ -61,4 +61,21 @@ class TranscriptTest {
         assertTrue(m.items().isEmpty())
         assertEquals("conv-2", m.meta.sessionId)
     }
+
+    @Test
+    fun consumesPiConfigEventFromSidecar() {
+        val m = ChatModel()
+        assertNull(m.piConfig)
+        m.feed(
+            obj(
+                """{"v":1,"seq":1,"type":"pi_config","config":{"models":[{"provider":"inference-server","id":"osmos35b","reasoning":true,"images":true,"thinking_levels":["off","low","high"]}],"settings":{"default_provider":"inference-server","default_model":"osmos35b","default_thinking_level":"low","auto_compact":true},"scoped_models":["inference-server/*"],"current_provider":"inference-server","current_model":"osmos35b","current_thinking":"low"}}""",
+            ),
+        )
+        val cfg = m.piConfig
+        assertNotNull(cfg)
+        assertEquals(1, cfg!!.models.size)
+        assertEquals("inference-server/osmos35b", cfg.models[0].key)
+        assertEquals("low", cfg.settings.defaultThinkingLevel)
+        assertEquals(listOf("off", "low", "high"), cfg.models[0].thinkingLevels)
+    }
 }

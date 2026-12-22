@@ -7,7 +7,8 @@ use anyhow::Result;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
-use crate::adapters::{ResolveContext, ResolvedSession, TranscriptParser, resolve_session};
+use crate::adapters::{ResolveContext, ResolvedSession, TranscriptParser, file_mtime, resolve_session};
+use crate::pi_config::{collect_pi_config, pi_agent_dir};
 use crate::protocol::{
     AgentState, EmittedEvent, Envelope, EventPayload, PROTOCOL_VERSION, ResetReason,
 };
@@ -78,7 +79,7 @@ impl NdjsonWriter {
 
 /// Disable ECHO and ONLCR when running inside a Rex PTY so stdout carries pure LF-delimited JSON
 /// and the `--wait-ready` newline isn't echoed back into the stream.
-fn configure_tty_if_needed() {
+pub fn configure_tty_if_needed() {
     unsafe {
         for fd in [io::stdin().as_raw_fd(), io::stdout().as_raw_fd()] {
             if libc::isatty(fd) == 1 {
@@ -97,7 +98,7 @@ fn configure_tty_if_needed() {
 
 /// Wait for a single `\r` or `\n` on stdin (used inside detached Rex blocks after TerminalStream
 /// finishes its initial Resize seed).
-async fn wait_for_ready_signal(timeout: Duration) -> Result<()> {
+pub async fn wait_for_ready_signal(timeout: Duration) -> Result<()> {
     let wait_task = tokio::task::spawn_blocking(|| {
         let mut byte = [0u8; 1];
         let mut count = 0usize;
@@ -151,12 +152,30 @@ pub async fn run_stream(cfg: StreamConfig) -> Result<()> {
 
     let mut writer = NdjsonWriter::new();
     let (fs_tx, mut fs_rx) = mpsc::channel::<()>(64);
+    let (pi_cfg_tx, mut pi_cfg_rx) = mpsc::channel::<serde_json::Value>(4);
 
     let mut active: Option<ActiveStream> = None;
     let mut emitted_not_found = false;
+    let mut pi_cfg_requested = false;
+    let agent_dir = pi_agent_dir(&ctx.home_dir);
+    let mut last_pi_settings_mtime = file_mtime(&agent_dir.join("settings.json"));
+    let mut last_pi_models_mtime = file_mtime(&agent_dir.join("models.json"));
+
+    let spawn_pi_config = |tx: mpsc::Sender<serde_json::Value>,
+                           home: PathBuf,
+                           cwd: PathBuf,
+                           pid: Option<u32>| {
+        tokio::spawn(async move {
+            let snap = collect_pi_config(&home, Some(&cwd), pid, true).await;
+            if let Ok(val) = serde_json::to_value(snap) {
+                let _ = tx.send(val).await;
+            }
+        });
+    };
 
     // Initial resolution attempt
     if let Some((adapter, session)) = resolve_session(&ctx, &cfg.agent)? {
+        let is_pi = session.agent_id == "pi";
         let mut parser = adapter.create_parser(&session);
         let mut tailer = JsonlTailer::new(session.transcript_path.clone(), cfg.tail_bytes);
         let watcher = start_watcher(&session.watch_dir, fs_tx.clone());
@@ -176,7 +195,22 @@ pub async fn run_stream(cfg: StreamConfig) -> Result<()> {
         writer.emit_all(initial_events)?;
         writer.emit(EmittedEvent::new(None, EventPayload::BacklogEnd {}))?;
 
-        if !cfg.follow {
+        if is_pi {
+            pi_cfg_requested = true;
+            if !cfg.follow {
+                let snap = collect_pi_config(&ctx.home_dir, Some(&ctx.cwd), ctx.pid, true).await;
+                if let Ok(val) = serde_json::to_value(snap) {
+                    writer.emit(EmittedEvent::new(None, EventPayload::PiConfig { config: val }))?;
+                }
+                return Ok(());
+            }
+            spawn_pi_config(
+                pi_cfg_tx.clone(),
+                ctx.home_dir.clone(),
+                ctx.cwd.clone(),
+                ctx.pid,
+            );
+        } else if !cfg.follow {
             return Ok(());
         }
 
@@ -202,7 +236,22 @@ pub async fn run_stream(cfg: StreamConfig) -> Result<()> {
             },
         ))?;
         writer.emit(EmittedEvent::new(None, EventPayload::BacklogEnd {}))?;
-        if !cfg.follow {
+        if cfg.agent.eq_ignore_ascii_case("pi") {
+            pi_cfg_requested = true;
+            if !cfg.follow {
+                let snap = collect_pi_config(&ctx.home_dir, Some(&ctx.cwd), ctx.pid, true).await;
+                if let Ok(val) = serde_json::to_value(snap) {
+                    writer.emit(EmittedEvent::new(None, EventPayload::PiConfig { config: val }))?;
+                }
+                return Ok(());
+            }
+            spawn_pi_config(
+                pi_cfg_tx.clone(),
+                ctx.home_dir.clone(),
+                ctx.cwd.clone(),
+                ctx.pid,
+            );
+        } else if !cfg.follow {
             return Ok(());
         }
     }
@@ -221,6 +270,9 @@ pub async fn run_stream(cfg: StreamConfig) -> Result<()> {
         }
 
         tokio::select! {
+            Some(config) = pi_cfg_rx.recv() => {
+                writer.emit(EmittedEvent::new(None, EventPayload::PiConfig { config }))?;
+            }
             _ = fs_rx.recv() => {
                 // Drain coalesced notify signals
                 while fs_rx.try_recv().is_ok() {}
@@ -237,6 +289,7 @@ pub async fn run_stream(cfg: StreamConfig) -> Result<()> {
             }
             _ = resolve_tick.tick() => {
                 if let Ok(Some((adapter, session))) = resolve_session(&ctx, &cfg.agent) {
+                    let is_pi = session.agent_id == "pi";
                     let switched = match &active {
                         None => true,
                         Some(st) => st.session.transcript_path != session.transcript_path,
@@ -276,6 +329,15 @@ pub async fn run_stream(cfg: StreamConfig) -> Result<()> {
                             tailer,
                             _watcher: watcher,
                         });
+                        if is_pi && !pi_cfg_requested {
+                            pi_cfg_requested = true;
+                            spawn_pi_config(
+                                pi_cfg_tx.clone(),
+                                ctx.home_dir.clone(),
+                                ctx.cwd.clone(),
+                                ctx.pid,
+                            );
+                        }
                     }
                 } else if active.is_none() && !emitted_not_found {
                     emitted_not_found = true;
@@ -292,6 +354,24 @@ pub async fn run_stream(cfg: StreamConfig) -> Result<()> {
                             effort: None,
                         },
                     ))?;
+                }
+
+                // Refresh Pi config if ~/.pi/agent/settings.json or models.json changed on disk.
+                let is_pi_stream = cfg.agent.eq_ignore_ascii_case("pi")
+                    || active.as_ref().map(|s| s.session.agent_id == "pi").unwrap_or(false);
+                if is_pi_stream {
+                    let cur_s = file_mtime(&agent_dir.join("settings.json"));
+                    let cur_m = file_mtime(&agent_dir.join("models.json"));
+                    if cur_s != last_pi_settings_mtime || cur_m != last_pi_models_mtime {
+                        last_pi_settings_mtime = cur_s;
+                        last_pi_models_mtime = cur_m;
+                        spawn_pi_config(
+                            pi_cfg_tx.clone(),
+                            ctx.home_dir.clone(),
+                            ctx.cwd.clone(),
+                            ctx.pid,
+                        );
+                    }
                 }
             }
             _ = tokio::signal::ctrl_c() => {

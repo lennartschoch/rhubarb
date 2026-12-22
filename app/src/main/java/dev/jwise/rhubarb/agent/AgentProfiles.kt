@@ -8,10 +8,12 @@ package dev.jwise.rhubarb.agent
 data class AgentProfile(
     /** The program name Rhubarb shows for the agent (see programOf). */
     val program: String,
-    /** The key that cycles the agent's mode. All four use Shift+Tab. */
-    val modeKey: String = "\u001b[Z",
-    /** Effort levels picked from a menu and sent as "/effort <level>" (Claude Code only). */
+    /** The key that cycles the agent's mode (Shift+Tab), or null if the agent has no permission mode. */
+    val modeKey: String? = "\u001b[Z",
+    /** Effort / thinking levels picked from a menu and sent as "[effortCommand] <level>". */
     val effortLevels: List<String>? = null,
+    val effortCommand: String = "/effort",
+    val effortLabel: String = "Effort",
     /** A chip that opens the agent's own model (and effort) picker, labelled from the screen. */
     val modelCommand: String? = null,
     val modelChipName: String = "Model",
@@ -19,6 +21,10 @@ data class AgentProfile(
     val commands: List<String>,
     /** Commands that throw away the conversation, so the strip asks first. */
     val confirm: Set<String> = emptySet(),
+    /** Slash commands that open a TUI overlay in the terminal (switches out of Chat View first). */
+    val terminalCommands: Set<String> = emptySet(),
+    /** Send slash commands via bracketed paste + Enter (bypasses slash-command autocomplete). */
+    val pasteCommands: Boolean = false,
     /** Reads the mode, model and working state from the bottom of the screen. */
     val read: (List<String>) -> ClaudeScreen,
 )
@@ -132,15 +138,70 @@ object AgentProfiles {
         },
     )
 
+    val PI_THINKING_LEVELS = listOf("off", "minimal", "low", "medium", "high", "xhigh", "max")
+
+    // Pi footer stats line:
+    //   "0.0%/1.0M (auto)                             (inference-server) osmos35b • low"
+    //   "0.0%/1.0M (auto)                osmos35b • thinking off"
+    //   "↑12k ↓4k $0.012 12.4%/256K (auto)     (melious) kimi-k3 • high"
+    //   "0.0%/33k (auto)                                  (inference-server) gemma-4-e4b"
+    //   "5.1%/1M (auto)              (provider) virtual → claude-opus-5-5 • xhigh"
+    private val piContextUsage = Regex("""(?:\d+(?:\.\d+)?%|\?)/\d+(?:\.\d+)?[kKM]?""")
+    private val piRightSide = Regex(
+        """^(?:\(([^)]+)\)\s+)?([^\s•→]+)(?:\s*→\s*([^\s•]+))?(?:\s*•(?:\s*(.*))?)?$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val piSpinner = Regex("""[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+\S""")
+
     val pi = AgentProfile(
         program = "Pi",
+        modeKey = null,
+        effortLevels = PI_THINKING_LEVELS,
+        effortCommand = "/thinking",
+        effortLabel = "Thinking",
         modelCommand = "/model",
-        commands = listOf("/compact", "/tree", "/resume", "/settings", "/new"),
+        commands = listOf("/compact", "/tree", "/resume", "/new"),
         confirm = setOf("/new"),
+        terminalCommands = setOf("/tree", "/resume", "/fork", "/scoped-models", "/trust", "/login", "/session", "/hotkeys"),
+        pasteCommands = true,
         read = { lines ->
+            val prompt = ClaudeScreenReader.readMenuOf(lines)
+            val nonBlank = lines.dropLastWhile { it.isBlank() }
+            val bottom = nonBlank.takeLast(5)
+            var provider: String? = null
+            var model: String? = null
+            var effort: String? = null
+            var contextUsage: String? = null
+            for (row in bottom.asReversed()) {
+                val trimmed = row.trim()
+                val ctxMatch = piContextUsage.find(trimmed) ?: continue
+                contextUsage = ctxMatch.value
+                val chunks = trimmed.split(multiSpace)
+                if (chunks.size >= 2) {
+                    val right = chunks.last().trim()
+                    val rm = piRightSide.matchEntire(right)
+                    if (rm != null) {
+                        provider = rm.groupValues[1].takeIf { it.isNotEmpty() }
+                        val rawModel = rm.groupValues[2].takeIf { it.isNotEmpty() && it != "no-model" }
+                        model = rawModel
+                        val rawThinking = rm.groupValues[4].trim().lowercase()
+                        effort = when {
+                            rawThinking == "thinking off" -> "off"
+                            rawThinking in PI_THINKING_LEVELS -> rawThinking
+                            else -> null
+                        }
+                    }
+                }
+                break
+            }
+            val busy = prompt == null && (working(lines) || nonBlank.takeLast(10).any { piSpinner.containsMatchIn(it) })
             ClaudeScreen(
-                prompt = ClaudeScreenReader.readMenuOf(lines),
-                working = working(lines),
+                prompt = prompt,
+                effort = effort,
+                working = busy,
+                model = model,
+                provider = provider,
+                contextUsage = contextUsage,
             )
         },
     )

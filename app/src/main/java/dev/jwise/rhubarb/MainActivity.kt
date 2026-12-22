@@ -217,7 +217,12 @@ private fun AppNav(deepLink: MutableStateFlow<Pair<String, String>?>) {
                 androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.weight(1f).fillMaxHeight()) {
                     val s = selSession; val b = selBlock
                     if (s != null && b != null) androidx.compose.runtime.key(b) {
-                        TerminalScreen(sessionId = s, blockId = b, onBack = { selSession = null; selBlock = null })
+                        TerminalScreen(
+                            sessionId = s,
+                            blockId = b,
+                            onBack = { selSession = null; selBlock = null },
+                            onOpenPane = { ns, nb -> openPane(ns, nb) },
+                        )
                     } else EmptyDetail()
                 }
             }
@@ -230,6 +235,7 @@ private fun AppNav(deepLink: MutableStateFlow<Pair<String, String>?>) {
                 sessionId = e.arguments!!.getString("sid")!!,
                 blockId = e.arguments!!.getString("bid")!!,
                 onBack = { nav.popBackStack() },
+                onOpenPane = { ns, nb -> openPane(ns, nb) },
             )
         }
     }

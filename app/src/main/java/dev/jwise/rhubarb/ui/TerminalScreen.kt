@@ -97,7 +97,12 @@ private class Bridge(
 @SuppressLint("SetJavaScriptEnabled")
 @OptIn(ExperimentalMaterial3Api::class, androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-fun TerminalScreen(sessionId: String, blockId: String, onBack: () -> Unit) {
+fun TerminalScreen(
+    sessionId: String,
+    blockId: String,
+    onBack: () -> Unit,
+    onOpenPane: (String, String) -> Unit = { _, _ -> },
+) {
     val app = RexApp.instance
     val hub by app.hub.collectAsState()
     val h = hub ?: run { Text("Not connected"); return }
@@ -117,7 +122,7 @@ fun TerminalScreen(sessionId: String, blockId: String, onBack: () -> Unit) {
 
     var status by remember { mutableStateOf<String?>("connecting…") }
     val mods = remember { KeyMods() }
-    var input by remember { mutableStateOf("") }
+    var input by remember { mutableStateOf(androidx.compose.ui.text.input.TextFieldValue("")) }
     // The message box: open unless turned off in Settings (Settings → Terminal → Message box).
     var compose by remember { mutableStateOf(app.settings.messageBox.value.value) }
     val messageFocus = remember { androidx.compose.ui.focus.FocusRequester() }
@@ -270,7 +275,8 @@ fun TerminalScreen(sessionId: String, blockId: String, onBack: () -> Unit) {
     // Android's own speech-to-text: it records, Rhubarb only gets the words, which land in the box.
     val dictate = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
         r.data?.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.let { t ->
-            input = if (input.isBlank()) t else input.trimEnd() + " " + t
+            val next = if (input.text.isBlank()) t else input.text.trimEnd() + " " + t
+            input = androidx.compose.ui.text.input.TextFieldValue(next, androidx.compose.ui.text.TextRange(next.length))
         }
     }
 
@@ -293,6 +299,7 @@ fun TerminalScreen(sessionId: String, blockId: String, onBack: () -> Unit) {
     // the controls strip and the message box.
     val prog = programOf(bl)
     val isClaude = prog.name == "Claude Code"
+    val isPi = prog.name == "Pi"
     val agentProfile = dev.jwise.rhubarb.agent.AgentProfiles.forProgram(prog.name)
 
     // Chat view (Claude Code, Antigravity, Pi): normalized NDJSON v1 stream from `rex-sidecar`
@@ -321,8 +328,7 @@ fun TerminalScreen(sessionId: String, blockId: String, onBack: () -> Unit) {
         lifecycle.addObserver(obs)
         onDispose { lifecycle.removeObserver(obs) }
     }
-    LaunchedEffect(follower, showChat, h, resumed) {
-        if (follower == null || !showChat) return@LaunchedEffect
+    suspend fun resolvePaneCwdAndPid(): Pair<String?, Int?> {
         val fg = runCatching {
             h.control.blockCall(sessionId, blockId, "com.superlogical.terminal.process")?.jsonObject
                 ?.get("foreground")?.jsonObject
@@ -330,16 +336,117 @@ fun TerminalScreen(sessionId: String, blockId: String, onBack: () -> Unit) {
         val cwd = fg?.get("cwd")?.jsonPrimitive?.contentOrNull
             ?: bl?.pwd?.let { p -> if (p.startsWith("file://")) "/" + p.removePrefix("file://").substringAfter('/') else p }
         val pid = fg?.get("pid")?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: bl?.processPid
+        return cwd to pid
+    }
+    LaunchedEffect(follower, showChat, h, resumed) {
+        if (follower == null || !showChat) return@LaunchedEffect
+        val (cwd, pid) = resolvePaneCwdAndPid()
         if (cwd != null) follower.start(cwd, pid, h)
     }
     val chatItems by (follower?.items ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
     val chatStatus by (follower?.status ?: remember { kotlinx.coroutines.flow.MutableStateFlow<String?>(null) }).collectAsState()
     val sidecarMeta by (follower?.meta ?: remember { kotlinx.coroutines.flow.MutableStateFlow(dev.jwise.rhubarb.agent.SidecarMeta()) }).collectAsState()
     val sidecarPrompt by (follower?.prompt ?: remember { kotlinx.coroutines.flow.MutableStateFlow<dev.jwise.rhubarb.agent.MenuPrompt?>(null) }).collectAsState()
+    val sidecarPiConfig by (follower?.piConfig ?: remember { kotlinx.coroutines.flow.MutableStateFlow<dev.jwise.rhubarb.agent.PiConfig?>(null) }).collectAsState()
     val answerOn by app.settings.answerButtons.value.collectAsState()
     val stripOn by app.settings.claudeBar.value.collectAsState()
     var claude by remember { mutableStateOf<dev.jwise.rhubarb.agent.ClaudeScreen?>(null) }
     var readTick by remember { mutableStateOf(0) }
+
+    // Pi native controls state: merges live footer + sidecar stream + on-demand `pi-config`/`pi-set`.
+    var piSheetTab by remember { mutableStateOf<PiSheetTab?>(null) }
+    var piRenameOpen by remember { mutableStateOf(false) }
+    var piCompactOpen by remember { mutableStateOf(false) }
+    var fetchedPiConfig by remember { mutableStateOf<dev.jwise.rhubarb.agent.PiConfig?>(null) }
+    var piConfigLoading by remember { mutableStateOf(false) }
+    var piSettingsSaving by remember { mutableStateOf(false) }
+    var piConfigError by remember { mutableStateOf<String?>(null) }
+    var piNeedsReload by remember { mutableStateOf(false) }
+    var optimisticPiModel by remember { mutableStateOf<Pair<String?, String>?>(null) }
+    var optimisticPiThinking by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(sidecarPiConfig) {
+        if (sidecarPiConfig != null) {
+            fetchedPiConfig = sidecarPiConfig
+            piConfigError = null
+        }
+    }
+    LaunchedEffect(optimisticPiModel) {
+        if (optimisticPiModel != null) {
+            delay(4000)
+            optimisticPiModel = null
+        }
+    }
+    LaunchedEffect(optimisticPiThinking) {
+        if (optimisticPiThinking != null) {
+            delay(4000)
+            optimisticPiThinking = null
+        }
+    }
+    val effectivePiConfig = fetchedPiConfig ?: sidecarPiConfig
+    val piEffectiveState = remember(claude, sidecarMeta, effectivePiConfig, optimisticPiModel, optimisticPiThinking, isPi) {
+        if (isPi) {
+            dev.jwise.rhubarb.agent.PiEffectiveState.resolve(
+                screen = claude,
+                meta = sidecarMeta,
+                config = effectivePiConfig,
+                optimisticModel = optimisticPiModel,
+                optimisticThinking = optimisticPiThinking,
+            )
+        } else null
+    }
+    fun refreshPiConfig() {
+        if (piConfigLoading) return
+        piConfigLoading = true
+        piConfigError = null
+        scope.launch {
+            val (cwd, pid) = resolvePaneCwdAndPid()
+            val dir = cwd ?: "~"
+            dev.jwise.rhubarb.agent.PiSidecarClient.fetchConfig(
+                hub = h, sessionId = sessionId, cwd = dir, pid = pid,
+                scope = app.scope, installId = app.settings.installId, paneId = blockId,
+            ).onSuccess { cfg ->
+                fetchedPiConfig = cfg
+                piConfigError = null
+            }.onFailure { err ->
+                piConfigError = err.message ?: "Couldn't load Pi config"
+            }
+            piConfigLoading = false
+        }
+    }
+    fun patchPiSettings(patch: JsonObject, markReload: Boolean) {
+        if (piSettingsSaving) return
+        piSettingsSaving = true
+        piConfigError = null
+        scope.launch {
+            val (cwd, _) = resolvePaneCwdAndPid()
+            val dir = cwd ?: "~"
+            dev.jwise.rhubarb.agent.PiSidecarClient.updateSettings(
+                hub = h, sessionId = sessionId, cwd = dir, patch = patch,
+                scope = app.scope, installId = app.settings.installId, paneId = blockId,
+            ).onSuccess { updated ->
+                val base = fetchedPiConfig ?: sidecarPiConfig ?: dev.jwise.rhubarb.agent.PiConfig()
+                val nextScoped = if ("enabled_models" in patch) updated.enabledModels else base.scopedModels
+                fetchedPiConfig = base.copy(settings = updated, scopedModels = nextScoped)
+                if (markReload) piNeedsReload = true
+            }.onFailure { err ->
+                val msg = err.message ?: "Couldn't save Pi setting"
+                piConfigError = msg
+                android.widget.Toast.makeText(ctx, msg, android.widget.Toast.LENGTH_LONG).show()
+            }
+            piSettingsSaving = false
+        }
+    }
+    LaunchedEffect(isPi, h, blockId, showChat) {
+        if (isPi && !showChat && effectivePiConfig == null && !piConfigLoading) {
+            delay(300)
+            if (effectivePiConfig == null && !piConfigLoading) refreshPiConfig()
+        }
+    }
+    LaunchedEffect(piSheetTab, isPi) {
+        if (isPi && piSheetTab != null && effectivePiConfig == null && !piConfigLoading) {
+            refreshPiConfig()
+        }
+    }
     LaunchedEffect(bl?.top?.state, bl?.top?.updatedAt) { readTick++ }
     LaunchedEffect(agentProfile, h) {
         val profile = agentProfile ?: run { claude = null; return@LaunchedEffect }
@@ -367,19 +474,48 @@ fun TerminalScreen(sessionId: String, blockId: String, onBack: () -> Unit) {
             }?.let { android.widget.Toast.makeText(ctx, it, android.widget.Toast.LENGTH_SHORT).show() }
         }
     }
-    /** Send the message box: paste it, then Enter. Empty: Enter, or Esc to stop Claude while it works. */
+    val activePrompt = claude?.prompt ?: sidecarPrompt
+    val agentWorking = activePrompt == null && (claude?.working == true || bl?.top?.state == "working" || sidecarMeta.state == "working")
+    /** Send the message box: paste it, then Enter. Empty: Enter, or Esc to stop the agent while it works. */
     fun sendMessage() {
-        if (input.isNotEmpty()) {
-            if (claude?.prompt != null) {
+        if (input.text.isNotEmpty()) {
+            if (activePrompt != null) {
                 android.widget.Toast.makeText(ctx, "Answer the question first", android.widget.Toast.LENGTH_SHORT).show()
                 return
             }
-            val text = input; input = ""
+            val text = input.text; input = androidx.compose.ui.text.input.TextFieldValue("")
             pasteText(text)
             inputs.trySend { delay(150); h.write(sessionId, blockId, "\r") }
-        } else if (claude?.working == true) send("\u001b") else key("\r")
+        } else if (agentWorking) send("\u001b") else key("\r")
     }
-    fun command(c: String) { jumpToLive(); send(c); inputs.trySend { delay(120); h.write(sessionId, blockId, "\r") }; readTick++ }
+    /** Queue a follow-up message in Pi while it is streaming (Alt+Enter). */
+    fun queuePiFollowUp() {
+        if (input.text.isEmpty()) return
+        val text = input.text; input = androidx.compose.ui.text.input.TextFieldValue("")
+        pasteText(text)
+        inputs.trySend { delay(150); h.write(sessionId, blockId, KeyMods.NEW_LINE) }
+        android.widget.Toast.makeText(ctx, "Queued follow-up", android.widget.Toast.LENGTH_SHORT).show()
+    }
+    fun command(c: String, forceTerminal: Boolean = false) {
+        val baseCmd = c.substringBefore(' ')
+        if ((forceTerminal || (agentProfile != null && baseCmd in agentProfile.terminalCommands)) && showChat) {
+            chatChoice = false
+            follower?.choice = false
+        }
+        jumpToLive()
+        if (agentProfile?.pasteCommands == true) {
+            pasteText(c)
+            inputs.trySend { delay(150); h.write(sessionId, blockId, "\r") }
+        } else {
+            send(c)
+            inputs.trySend { delay(120); h.write(sessionId, blockId, "\r") }
+        }
+        readTick++
+        scope.launch {
+            delay(350); readTick++
+            delay(650); readTick++
+        }
+    }
     val webView = remember {
         WebView(ctx).apply {
             // Without explicit MATCH_PARENT, AndroidView gives the WebView WRAP_CONTENT and it
@@ -551,6 +687,8 @@ fun TerminalScreen(sessionId: String, blockId: String, onBack: () -> Unit) {
                                 DropdownMenuItem(text = { Text("Smaller text") }, leadingIcon = { Icon(Sym.ZoomOut, null) },
                                     onClick = { zoom = (zoom / 1.15f).coerceAtLeast(0.5f); if (!useGhostty) js("rex.zoom($zoom)") })
                             }
+                            if (isPi) DropdownMenuItem(text = { Text("Pi controls") }, leadingIcon = { Icon(Sym.Tune, null) },
+                                onClick = { paneMenu = false; piSheetTab = PiSheetTab.Model })
                             DropdownMenuItem(text = { Text("Send an image") }, leadingIcon = { Icon(Sym.AddPhotoAlternate, null) },
                                 onClick = { paneMenu = false; pickImages.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) })
                             if (h.control.apiRevision >= dev.jwise.rhubarb.rex.RexDownload.MIN_REVISION)
@@ -596,9 +734,7 @@ fun TerminalScreen(sessionId: String, blockId: String, onBack: () -> Unit) {
                 } else {
                     AndroidView(factory = { webView }, modifier = Modifier.fillMaxSize())
                 }
-                val activePrompt = claude?.prompt ?: sidecarPrompt
-                val isWorking = activePrompt == null && (claude?.working == true || bl?.top?.state == "working" || sidecarMeta.state == "working")
-                if (showChat) ChatView(chatItems, chatStatus, isWorking, termBg, termFg, Modifier.fillMaxSize(),
+                if (showChat) ChatView(chatItems, chatStatus, agentWorking, termBg, termFg, Modifier.fillMaxSize(),
                     anchor = follower?.anchor, onAnchor = { follower?.anchor = it })
                 // Invisible owner of the soft keyboard; tapping the terminal focuses it.
                 AndroidView(factory = { inputView }, modifier = Modifier.size(1.dp))
@@ -619,10 +755,19 @@ fun TerminalScreen(sessionId: String, blockId: String, onBack: () -> Unit) {
                 }
             }
             if (!finding && (agentProfile != null || sidecarPrompt != null)) {
-                (claude?.prompt ?: sidecarPrompt)?.takeIf { answerOn && it.answers.isNotEmpty() }?.let { p ->
+                activePrompt?.takeIf { answerOn && it.answers.isNotEmpty() }?.let { p ->
                     AnswerCard(p, answering) { o -> answer(p, o) }
                 }
-                if (stripOn && agentProfile != null) AgentStrip(agentProfile, claude, onKeys = { k -> jumpToLive(); send(k); scope.launch { delay(400); readTick++ } }, onCommand = ::command)
+                if (stripOn && agentProfile != null) AgentStrip(
+                    profile = agentProfile,
+                    screen = claude,
+                    working = agentWorking,
+                    piState = piEffectiveState,
+                    onOpenPiSheet = if (isPi) ({ tab -> piSheetTab = tab }) else null,
+                    onPiRename = if (isPi) ({ piRenameOpen = true }) else null,
+                    onKeys = { k -> jumpToLive(); send(k); scope.launch { delay(400); readTick++ } },
+                    onCommand = { c -> command(c) },
+                )
             }
             if (finding) FindBar(
                 query = findQuery, onQuery = { findQuery = it },
@@ -647,7 +792,7 @@ fun TerminalScreen(sessionId: String, blockId: String, onBack: () -> Unit) {
                 // One wide pill, like the Claude and Messages apps: + to attach, then the text,
                 // then Enter/Send/Stop and the mic inside it.
                 var attachMenu by remember { mutableStateOf(false) }
-                val stop = input.isEmpty() && claude?.working == true
+                val stop = input.text.isEmpty() && agentWorking
                 androidx.compose.material3.TextField(
                     value = input, onValueChange = { input = it },
                     modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 8.dp)
@@ -676,9 +821,17 @@ fun TerminalScreen(sessionId: String, blockId: String, onBack: () -> Unit) {
                     },
                     trailingIcon = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (isPi && agentWorking && input.text.isNotEmpty()) {
+                                IconButton(
+                                    onClick = ::queuePiFollowUp,
+                                    shapes = androidx.compose.material3.IconButtonDefaults.shapes(),
+                                ) {
+                                    Icon(Sym.SubdirectoryArrowRight, "Queue follow-up (Alt+Enter)", tint = MaterialTheme.colorScheme.secondary)
+                                }
+                            }
                             IconButton(onClick = ::sendMessage, shapes = androidx.compose.material3.IconButtonDefaults.shapes()) {
                                 when {
-                                    input.isNotEmpty() -> Icon(Sym.Send, "Send", tint = MaterialTheme.colorScheme.primary)
+                                    input.text.isNotEmpty() -> Icon(Sym.Send, if (isPi && agentWorking) "Steer now" else "Send", tint = MaterialTheme.colorScheme.primary)
                                     stop -> Icon(Sym.Stop, "Stop", tint = MaterialTheme.colorScheme.error)
                                     else -> Icon(Sym.KeyboardReturn, "Press Enter")
                                 }
@@ -706,6 +859,138 @@ fun TerminalScreen(sessionId: String, blockId: String, onBack: () -> Unit) {
         }
     }
     if (downloading) DownloadSheet(h, sessionId, blockId, downloadPath ?: bl?.pwd, onDismiss = { downloading = false; downloadPath = null })
+    if (isPi && piSheetTab != null && piEffectiveState != null) {
+        PiControlsSheet(
+            initialTab = piSheetTab!!,
+            state = piEffectiveState,
+            config = effectivePiConfig,
+            loading = piConfigLoading,
+            saving = piSettingsSaving,
+            error = piConfigError,
+            working = agentWorking,
+            needsReload = piNeedsReload,
+            onRefresh = ::refreshPiConfig,
+            onSelectModel = { provider, modelId, saveAsDefault ->
+                val ref = if (!provider.isNullOrBlank()) "$provider/$modelId" else modelId
+                optimisticPiModel = provider to modelId
+                val picked = effectivePiConfig?.models?.firstOrNull {
+                    it.id.equals(modelId, ignoreCase = true) && (provider == null || it.provider.equals(provider, ignoreCase = true))
+                }
+                if (picked?.reasoning == false) optimisticPiThinking = "off"
+                command("/model $ref")
+                if (saveAsDefault && !provider.isNullOrBlank()) {
+                    patchPiSettings(
+                        buildJsonObject {
+                            put("default_provider", provider)
+                            put("default_model", modelId)
+                        },
+                        markReload = false,
+                    )
+                }
+                piSheetTab = null
+                val note = if (saveAsDefault && !provider.isNullOrBlank()) "Model: $modelId (saved as default)" else "Model: $modelId"
+                android.widget.Toast.makeText(ctx, note, android.widget.Toast.LENGTH_SHORT).show()
+            },
+            onSelectThinking = { level, applyScope ->
+                optimisticPiThinking = level
+                command("/thinking $level")
+                when (applyScope) {
+                    ThinkingApplyScope.Session -> Unit
+                    ThinkingApplyScope.ModelDefault -> {
+                        val prov = piEffectiveState.provider
+                        val mid = piEffectiveState.modelId
+                        if (!prov.isNullOrBlank() && !mid.isNullOrBlank()) {
+                            patchPiSettings(
+                                buildJsonObject {
+                                    put("model_thinking_levels", buildJsonObject { put("$prov/$mid", level) })
+                                },
+                                markReload = false,
+                            )
+                        }
+                    }
+                    ThinkingApplyScope.GlobalDefault -> {
+                        patchPiSettings(buildJsonObject { put("default_thinking_level", level) }, markReload = false)
+                    }
+                }
+                piSheetTab = null
+                val note = when (applyScope) {
+                    ThinkingApplyScope.Session -> "Thinking: $level"
+                    ThinkingApplyScope.ModelDefault -> "Thinking: $level (default for ${piEffectiveState.modelId})"
+                    ThinkingApplyScope.GlobalDefault -> "Thinking: $level (global default)"
+                }
+                android.widget.Toast.makeText(ctx, note, android.widget.Toast.LENGTH_SHORT).show()
+            },
+            onClearModelThinkingOverride = { modelKey ->
+                patchPiSettings(clearModelThinkingPatch(modelKey), markReload = false)
+                android.widget.Toast.makeText(ctx, "Cleared model thinking override", android.widget.Toast.LENGTH_SHORT).show()
+            },
+            onCycleThinking = {
+                jumpToLive()
+                send("\u001b[Z")
+                scope.launch {
+                    delay(350); readTick++
+                    delay(650); readTick++
+                }
+            },
+            onRunCommand = { cmd ->
+                when (cmd.trim()) {
+                    "/name" -> piRenameOpen = true
+                    else -> command(cmd)
+                }
+            },
+            onPrefillCommand = { text ->
+                compose = true
+                input = androidx.compose.ui.text.input.TextFieldValue(text, androidx.compose.ui.text.TextRange(text.length))
+                scope.launch {
+                    delay(120)
+                    runCatching { messageFocus.requestFocus() }
+                }
+            },
+            onUpdateSettings = { patch -> patchPiSettings(patch, markReload = true) },
+            onReloadPi = {
+                piNeedsReload = false
+                piSheetTab = null
+                command("/reload")
+                android.widget.Toast.makeText(ctx, "Reloading Pi…", android.widget.Toast.LENGTH_SHORT).show()
+            },
+            onOpenTerminalCommand = { cmd -> command(cmd, forceTerminal = true) },
+            onOpenSessionInNewTab = { sess ->
+                scope.launch {
+                    try {
+                        val (cwd, _) = resolvePaneCwdAndPid()
+                        val runCmd = "pi --session ${dev.jwise.rhubarb.agent.PiCommandFilter.shellQuote(sess.path)}"
+                        val newBid = h.newWindow(sessionId, sess.displayTitle.take(40), cwd, runCmd)
+                        onOpenPane(sessionId, newBid)
+                    } catch (e: Exception) {
+                        android.widget.Toast.makeText(ctx, "Couldn't open session: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
+            onRenameSession = { piSheetTab = null; piRenameOpen = true },
+            onCompactWithInstructions = { piSheetTab = null; piCompactOpen = true },
+            onDismiss = { piSheetTab = null },
+        )
+    }
+    if (isPi && piRenameOpen) {
+        PiRenameSessionDialog(
+            currentName = piEffectiveState?.sessionName,
+            onConfirm = { newName ->
+                piRenameOpen = false
+                command("/name $newName")
+                fetchedPiConfig = (fetchedPiConfig ?: sidecarPiConfig)?.copy(sessionName = newName)
+            },
+            onDismiss = { piRenameOpen = false },
+        )
+    }
+    if (isPi && piCompactOpen) {
+        PiCompactDialog(
+            onConfirm = { instructions ->
+                piCompactOpen = false
+                command(if (instructions != null) "/compact $instructions" else "/compact")
+            },
+            onDismiss = { piCompactOpen = false },
+        )
+    }
 }
 
 data class PhoneGrid(val cols: Int, val rows: Int, val cellW: Int, val cellH: Int)

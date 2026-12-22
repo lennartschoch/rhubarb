@@ -67,19 +67,29 @@ fun AnswerCard(p: MenuPrompt, busy: Boolean, onAnswer: (MenuOption) -> Unit) {
 
 /**
  * A coding agent's controls above the key bar, from its [dev.jwise.rhubarb.agent.AgentProfile]:
- * its mode (tap cycles it with the agent's own key), effort or model, Stop while it works, and
- * its common slash commands. Commands that throw the conversation away ask first.
+ * its mode (tap cycles it with the agent's own key), effort/thinking or model, Stop while it works,
+ * and its common slash commands. Commands that throw the conversation away ask first.
  */
 @Composable
-fun AgentStrip(profile: dev.jwise.rhubarb.agent.AgentProfile, screen: ClaudeScreen?, onKeys: (String) -> Unit, onCommand: (String) -> Unit) {
+fun AgentStrip(
+    profile: dev.jwise.rhubarb.agent.AgentProfile,
+    screen: ClaudeScreen?,
+    onKeys: (String) -> Unit,
+    onCommand: (String) -> Unit,
+    working: Boolean = screen?.working == true,
+    piState: dev.jwise.rhubarb.agent.PiEffectiveState? = null,
+    onOpenPiSheet: ((PiSheetTab) -> Unit)? = null,
+    onPiRename: (() -> Unit)? = null,
+) {
     var effortMenu by remember { mutableStateOf(false) }
     var confirming by remember { mutableStateOf<String?>(null) }
-    val isClaude = profile.effortLevels != null
+    val isPi = profile === dev.jwise.rhubarb.agent.AgentProfiles.pi && onOpenPiSheet != null
+    val isClaude = profile === dev.jwise.rhubarb.agent.AgentProfiles.claude
     Row(
         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (screen?.working == true) AssistChip(
+        if (working) AssistChip(
             onClick = { onKeys("\u001b") }, label = { Text("Stop") },
             leadingIcon = { Icon(Sym.Stop, null, Modifier.size(AssistChipDefaults.IconSize)) },
             shape = CircleShape, border = null,
@@ -87,44 +97,90 @@ fun AgentStrip(profile: dev.jwise.rhubarb.agent.AgentProfile, screen: ClaudeScre
                 containerColor = MaterialTheme.colorScheme.errorContainer, labelColor = MaterialTheme.colorScheme.onErrorContainer,
                 leadingIconContentColor = MaterialTheme.colorScheme.onErrorContainer),
         )
-        AssistChip(
-            onClick = { onKeys(profile.modeKey) },
-            label = { Text(screen?.mode?.let { modeName(it, isClaude) } ?: "Mode") },
-            shape = CircleShape, border = null, colors = tonalChip(),
-            leadingIcon = { Icon(Sym.Shield, "Mode, tap for the next", Modifier.size(AssistChipDefaults.IconSize)) },
-        )
-        profile.effortLevels?.let { levels ->
-            Box {
+        if (isPi) {
+            val modelLabel = piState?.modelChipLabel ?: screen?.model ?: profile.modelChipName
+            AssistChip(
+                onClick = { onOpenPiSheet(PiSheetTab.Model) },
+                label = { Text(if (modelLabel.length > 28) modelLabel.take(27) + "…" else modelLabel, maxLines = 1) },
+                shape = CircleShape, border = null, colors = tonalChip(),
+                leadingIcon = { Icon(Sym.AutoAwesome, "Select Pi model", Modifier.size(AssistChipDefaults.IconSize)) },
+            )
+            val thinkingLabel = (piState?.thinkingLevel ?: screen?.effort)?.let { "Thinking: $it" } ?: "Thinking"
+            AssistChip(
+                onClick = { onOpenPiSheet(PiSheetTab.Thinking) },
+                label = { Text(thinkingLabel, maxLines = 1) },
+                shape = CircleShape, border = null, colors = tonalChip(),
+                leadingIcon = { Icon(Sym.Speed, "Select Pi thinking level", Modifier.size(AssistChipDefaults.IconSize)) },
+            )
+            AssistChip(
+                onClick = { onOpenPiSheet(PiSheetTab.Commands) },
+                label = { Text("Commands", maxLines = 1) },
+                shape = CircleShape, border = null, colors = tonalChip(),
+                leadingIcon = { Icon(Sym.Code, "Pi prompts and skills", Modifier.size(AssistChipDefaults.IconSize)) },
+            )
+            AssistChip(
+                onClick = { onOpenPiSheet(PiSheetTab.Session) },
+                label = { Text("Session", maxLines = 1) },
+                shape = CircleShape, border = null, colors = tonalChip(),
+                leadingIcon = { Icon(Sym.Info, "Pi session stats and history", Modifier.size(AssistChipDefaults.IconSize)) },
+            )
+            AssistChip(
+                onClick = { onOpenPiSheet(PiSheetTab.Settings) },
+                label = { Text("Settings", maxLines = 1) },
+                shape = CircleShape, border = null, colors = tonalChip(),
+                leadingIcon = { Icon(Sym.Tune, "Pi settings", Modifier.size(AssistChipDefaults.IconSize)) },
+            )
+        } else {
+            profile.modeKey?.let { modeKey ->
                 AssistChip(
-                    onClick = { effortMenu = true },
-                    label = { Text(screen?.effort?.let { "Effort: $it" } ?: "Effort") },
+                    onClick = { onKeys(modeKey) },
+                    label = { Text(screen?.mode?.let { modeName(it, isClaude) } ?: "Mode") },
                     shape = CircleShape, border = null, colors = tonalChip(),
-                    leadingIcon = { Icon(Sym.Speed, null, Modifier.size(AssistChipDefaults.IconSize)) },
+                    leadingIcon = { Icon(Sym.Shield, "Mode, tap for the next", Modifier.size(AssistChipDefaults.IconSize)) },
                 )
-                DropdownMenu(expanded = effortMenu, onDismissRequest = { effortMenu = false }) {
-                    levels.forEach { level ->
-                        DropdownMenuItem(
-                            text = { Text(level) },
-                            trailingIcon = { if (level == screen?.effort) Icon(Sym.Check, "Current") },
-                            onClick = { effortMenu = false; onCommand("/effort $level") },
-                        )
+            }
+            profile.effortLevels?.let { levels ->
+                Box {
+                    AssistChip(
+                        onClick = { effortMenu = true },
+                        label = { Text(screen?.effort?.let { "${profile.effortLabel}: $it" } ?: profile.effortLabel) },
+                        shape = CircleShape, border = null, colors = tonalChip(),
+                        leadingIcon = { Icon(Sym.Speed, null, Modifier.size(AssistChipDefaults.IconSize)) },
+                    )
+                    DropdownMenu(expanded = effortMenu, onDismissRequest = { effortMenu = false }) {
+                        levels.forEach { level ->
+                            DropdownMenuItem(
+                                text = { Text(level) },
+                                trailingIcon = { if (level == screen?.effort) Icon(Sym.Check, "Current") },
+                                onClick = { effortMenu = false; onCommand("${profile.effortCommand} $level") },
+                            )
+                        }
                     }
                 }
             }
-        }
-        // Other agents pick model and effort in their own picker; the chip shows what's in use.
-        profile.modelCommand?.let { cmd ->
-            AssistChip(
-                onClick = { onCommand(cmd) },
-                label = { Text(screen?.model?.let { if (it.length > 28) it.take(27) + "…" else it } ?: profile.modelChipName,
-                    maxLines = 1) },
-                shape = CircleShape, border = null, colors = tonalChip(),
-                leadingIcon = { Icon(Sym.Speed, null, Modifier.size(AssistChipDefaults.IconSize)) },
-            )
+            // Other agents pick model and effort in their own picker; the chip shows what's in use.
+            profile.modelCommand?.let { cmd ->
+                AssistChip(
+                    onClick = { onCommand(cmd) },
+                    label = { Text(screen?.model?.let { if (it.length > 28) it.take(27) + "…" else it } ?: profile.modelChipName,
+                        maxLines = 1) },
+                    shape = CircleShape, border = null, colors = tonalChip(),
+                    leadingIcon = { Icon(Sym.Speed, null, Modifier.size(AssistChipDefaults.IconSize)) },
+                )
+            }
         }
         profile.commands.forEach { c ->
-            AssistChip(onClick = { if (c in profile.confirm) confirming = c else onCommand(c) }, label = { Text(c) },
-                shape = CircleShape, border = null, colors = tonalChip())
+            AssistChip(
+                onClick = {
+                    when {
+                        c in profile.confirm -> confirming = c
+                        isPi && c == "/name" && onPiRename != null -> onPiRename()
+                        else -> onCommand(c)
+                    }
+                },
+                label = { Text(c) },
+                shape = CircleShape, border = null, colors = tonalChip(),
+            )
         }
     }
     confirming?.let { c ->

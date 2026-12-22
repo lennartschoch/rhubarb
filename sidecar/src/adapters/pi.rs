@@ -184,13 +184,25 @@ impl AgentAdapter for PiAdapter {
 #[derive(Default)]
 pub struct PiParser {
     line_seq: u64,
+    last_provider: Option<String>,
     last_model: Option<String>,
     last_effort: Option<String>,
+}
+
+impl PiParser {
+    fn formatted_model(&self) -> Option<String> {
+        match (&self.last_provider, &self.last_model) {
+            (Some(p), Some(m)) if !p.is_empty() && !m.contains('/') => Some(format!("{p}/{m}")),
+            (_, Some(m)) => Some(m.clone()),
+            _ => None,
+        }
+    }
 }
 
 impl TranscriptParser for PiParser {
     fn reset(&mut self) {
         self.line_seq = 0;
+        self.last_provider = None;
         self.last_model = None;
         self.last_effort = None;
     }
@@ -218,15 +230,17 @@ impl TranscriptParser for PiParser {
 
         match rec_type {
             "model_change" => {
+                let provider = v.get("provider").and_then(|x| x.as_str()).map(ToString::to_string);
                 if let Some(model) = v.get("modelId").and_then(|x| x.as_str()) {
-                    if self.last_model.as_deref() != Some(model) {
+                    if self.last_model.as_deref() != Some(model) || self.last_provider != provider {
+                        self.last_provider = provider;
                         self.last_model = Some(model.to_string());
                         out.push(EmittedEvent::new(
                             ts,
                             EventPayload::Status {
                                 state: AgentState::Watching,
                                 detail: None,
-                                model: self.last_model.clone(),
+                                model: self.formatted_model(),
                                 mode: None,
                                 effort: self.last_effort.clone(),
                             },
@@ -243,7 +257,7 @@ impl TranscriptParser for PiParser {
                             EventPayload::Status {
                                 state: AgentState::Watching,
                                 detail: None,
-                                model: self.last_model.clone(),
+                                model: self.formatted_model(),
                                 mode: None,
                                 effort: self.last_effort.clone(),
                             },
@@ -288,6 +302,9 @@ impl TranscriptParser for PiParser {
                         }
                     }
                     "assistant" => {
+                        if let Some(provider) = msg.get("provider").and_then(|x| x.as_str()) {
+                            self.last_provider = Some(provider.to_string());
+                        }
                         if let Some(model) = msg.get("model").and_then(|x| x.as_str()) {
                             if self.last_model.as_deref() != Some(model) {
                                 self.last_model = Some(model.to_string());
@@ -406,7 +423,7 @@ impl TranscriptParser for PiParser {
                                     EventPayload::Status {
                                         state: AgentState::Idle,
                                         detail: None,
-                                        model: self.last_model.clone(),
+                                        model: self.formatted_model(),
                                         mode: None,
                                         effort: self.last_effort.clone(),
                                     },
@@ -433,7 +450,7 @@ impl TranscriptParser for PiParser {
                                     EventPayload::Status {
                                         state: AgentState::Error,
                                         detail: None,
-                                        model: self.last_model.clone(),
+                                        model: self.formatted_model(),
                                         mode: None,
                                         effort: self.last_effort.clone(),
                                     },
@@ -445,7 +462,7 @@ impl TranscriptParser for PiParser {
                                     EventPayload::Status {
                                         state: AgentState::Working,
                                         detail: None,
-                                        model: self.last_model.clone(),
+                                        model: self.formatted_model(),
                                         mode: None,
                                         effort: self.last_effort.clone(),
                                     },
@@ -457,7 +474,7 @@ impl TranscriptParser for PiParser {
                                     EventPayload::Status {
                                         state: AgentState::Idle,
                                         detail: None,
-                                        model: self.last_model.clone(),
+                                        model: self.formatted_model(),
                                         mode: None,
                                         effort: self.last_effort.clone(),
                                     },

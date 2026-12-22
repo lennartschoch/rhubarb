@@ -100,6 +100,8 @@ class ChatModel {
         private set
     var activePrompt: MenuPrompt? = null
         private set
+    var piConfig: PiConfig? = null
+        private set
     var statusMessage: String? = null
         private set
     var backlogComplete: Boolean = false
@@ -212,6 +214,10 @@ class ChatModel {
                 }
                 false
             }
+            "pi_config" -> {
+                (o["config"] as? JsonObject)?.let(PiConfig::fromJson)?.let { piConfig = it }
+                false
+            }
             else -> false // forward-compatible: skip unknown future v1 event types
         }
     }
@@ -270,6 +276,9 @@ class TranscriptFollower(
 
     private val _prompt = MutableStateFlow<MenuPrompt?>(null)
     val prompt: StateFlow<MenuPrompt?> = _prompt
+
+    private val _piConfig = MutableStateFlow<PiConfig?>(null)
+    val piConfig: StateFlow<PiConfig?> = _piConfig
 
     private var job: Job? = null
     private var blockId: String? = null
@@ -357,6 +366,7 @@ class TranscriptFollower(
                             _items.value = model.items()
                             _meta.value = model.meta
                             _prompt.value = model.activePrompt
+                            _piConfig.value = model.piConfig
                             _status.value = model.statusMessage
                         }
                     }
@@ -388,9 +398,10 @@ class TranscriptFollower(
                                     if (runCatching { model.feed(obj) }.getOrDefault(false)) {
                                         dirty = true
                                     }
-                                    // Always reflect status / meta / prompt updates promptly.
+                                    // Always reflect status / meta / prompt / config updates promptly.
                                     _meta.value = model.meta
                                     _prompt.value = model.activePrompt
+                                    _piConfig.value = model.piConfig
                                     if (model.statusMessage != null && _items.value.isEmpty()) {
                                         _status.value = model.statusMessage
                                     }
@@ -482,8 +493,8 @@ class TranscriptFollower(
         internal const val SIDECAR_LAUNCHER_SH =
             """BIN="${'$'}{REX_SIDECAR:-}"
 if [ -z "${'$'}BIN" ]; then
-  if command -v rex-sidecar >/dev/null 2>&1; then BIN="$(command -v rex-sidecar)"
-  elif [ -x "${'$'}HOME/.local/bin/rex-sidecar" ]; then BIN="${'$'}HOME/.local/bin/rex-sidecar"
+  if [ -x "${'$'}HOME/.local/bin/rex-sidecar" ]; then BIN="${'$'}HOME/.local/bin/rex-sidecar"
+  elif command -v rex-sidecar >/dev/null 2>&1; then BIN="$(command -v rex-sidecar)"
   elif [ -x "/usr/local/bin/rex-sidecar" ]; then BIN="/usr/local/bin/rex-sidecar"
   fi
 fi

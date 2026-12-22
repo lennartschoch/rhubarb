@@ -31,10 +31,12 @@ data class MenuPrompt(
     val permission: Boolean
         get() = question?.startsWith("Do you want", ignoreCase = true) == true ||
             question?.startsWith("Do you trust", ignoreCase = true) == true ||
+            question?.startsWith("Trust ", ignoreCase = true) == true ||
             question?.startsWith("Run this", ignoreCase = true) == true ||
             question?.startsWith("Allow ", ignoreCase = true) == true ||
             options.firstOrNull()?.label?.startsWith("Yes") == true ||
-            options.firstOrNull()?.label?.startsWith("Allow", ignoreCase = true) == true
+            options.firstOrNull()?.label?.startsWith("Allow", ignoreCase = true) == true ||
+            options.firstOrNull()?.label?.startsWith("Trust", ignoreCase = true) == true
 
     /** The options one press answers, in order. */
     val answers: List<MenuOption> get() = options.filterNot { it.needsTyping }
@@ -66,17 +68,21 @@ data class MenuPrompt(
     }
 }
 
-/** What the bottom of a Claude Code pane shows. */
+/** What the bottom of an agent pane shows. */
 data class ClaudeScreen(
     val prompt: MenuPrompt? = null,
     /** The permission mode: "default", "auto", "plan", "accept edits", "manual"… Null if not shown. */
     val mode: String? = null,
-    /** The effort level if the screen says it ("high"), else null. */
+    /** The effort / thinking level if the screen says it ("high", "low", "off"), else null. */
     val effort: String? = null,
-    /** Claude is working and Esc would interrupt it. */
+    /** The agent is working and Esc would interrupt it. */
     val working: Boolean = false,
     /** The model (and effort) the agent's footer shows, for agents other than Claude Code. */
     val model: String? = null,
+    /** Optional provider name shown in the footer (e.g. Pi's "(inference-server) osmos35b"). */
+    val provider: String? = null,
+    /** Optional context usage summary from the footer (e.g. Pi's "12.4%/1.0M"). */
+    val contextUsage: String? = null,
 )
 
 object ClaudeScreenReader {
@@ -119,10 +125,10 @@ object ClaudeScreenReader {
     fun readMenuOf(lines: List<String>): MenuPrompt? = readMenu(lines.map { stripBox(it.trimEnd()) }.dropLastWhile { it.isBlank() })
 
     private val TAIL_HINT = Regex("(?i)esc|enter|to select|to navigate|navigate|confirm|cancel|amend|skip")
-    private val UNNUMBERED_NAV_HINT = Regex("(?i)↑/↓|navigate.*(confirm|select)|enter\\s+(confirm|select)")
-    private val UNNUMBERED_SELECTED = Regex("""^(\s*)(❯|›|>)(\s+)(\S.*)$""")
+    private val UNNUMBERED_NAV_HINT = Regex("(?i)(?:↑/↓|↑↓)\\s*navigate|navigate.*(?:confirm|select|save)|enter\\s+(?:confirm|select|save)")
+    private val UNNUMBERED_SELECTED = Regex("""^(\s*)(❯|›|>|→)(\s+)(\S.*)$""")
     private val FOOTER_NOISE = Regex("(?i)^(?:\\?\\s*for shortcuts|esc to (?:cancel|interrupt))|(?:accept-edits|plan|auto)\\s*·\\s*\\S")
-    private val ASKS = Regex("^(Do you|Would you|Allow|Should|Which|What|Proceed|Continue|Are you|Run this|Question\\s+\\d+)", RegexOption.IGNORE_CASE)
+    private val ASKS = Regex("^(Do you|Would you|Allow|Should|Which|What|Proceed|Continue|Are you|Run this|Trust |Question\\s+\\d+)", RegexOption.IGNORE_CASE)
 
     private fun readMenu(rows: List<String>): MenuPrompt? =
         readNumberedMenu(rows) ?: readUnnumberedMenu(rows)
@@ -230,23 +236,30 @@ object ClaudeScreenReader {
     }
 
     /**
-     * Unnumbered cursor-selected menus such as Antigravity's "Trust this folder?" prompt:
+     * Unnumbered cursor-selected menus such as Antigravity's "Trust this folder?" prompt or Pi's
+     * "Trust project folder?" / extension selector prompts:
      * ```
-     * > Yes, I trust this folder
-     *   No, exit
-     *
-     *   ↑/↓ Navigate · enter Confirm
+     * → Trust
+     *   Do not trust
+     * ↑↓ navigate  enter select  escape/ctrl+c cancel
      * ```
      * Requires an explicit interactive navigation hint in the tail so ordinary terminal lines
-     * beginning with `>` never match.
+     * beginning with `>` or `→` never match.
      */
     private fun readUnnumberedMenu(rows: List<String>): MenuPrompt? {
         var i = rows.lastIndex
         var hintIdx = -1
         var seen = 0
-        while (i >= 0 && seen < 4) {
+        var crossedRules = 0
+        while (i >= 0 && seen < 6) {
             val r = rows[i]
-            if (isRule(r)) return null
+            if (isRule(r)) {
+                // Allow a single bottom border below the hint (e.g. Pi's DynamicBorder + 2 footer lines),
+                // but stop if we cross a second border.
+                if (++crossedRules > 1) return null
+                i--
+                continue
+            }
             if (r.isNotBlank()) {
                 seen++
                 if (UNNUMBERED_NAV_HINT.containsMatchIn(r)) {
@@ -264,10 +277,10 @@ object ClaudeScreenReader {
 
         val rawOpts = ArrayList<Pair<Boolean, String>>()
         var labelCol = -1
-        while (i >= 0 && rawOpts.size < 6) {
+        while (i >= 0 && rawOpts.size < 8) {
             val r = rows[i]
             if (r.isBlank() || isRule(r)) break
-            if (FOOTER_NOISE.containsMatchIn(r.trim()) || TAIL_HINT.containsMatchIn(r.trim())) break
+            if (FOOTER_NOISE.containsMatchIn(r.trim()) || UNNUMBERED_NAV_HINT.containsMatchIn(r.trim())) break
             val sm = UNNUMBERED_SELECTED.matchEntire(r)
             if (sm != null) {
                 val col = sm.groupValues[1].length + sm.groupValues[2].length + sm.groupValues[3].length

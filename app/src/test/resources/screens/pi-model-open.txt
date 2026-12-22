@@ -1,0 +1,15 @@
+────────────────────────────────────────────────────────────────────────────────────────────────────
+
+Only showing models from configured providers. Use /login to add providers.
+
+>
+
+→ ✓ osmos35b (Osmos 35B (Qwen4 35B liberated)) [inference-server] · default
+    qwen4-35b-a3b-fp8 [inference-server]
+    kimi-k3 (Kimi K3 (Melious)) [melious]
+  (1/168)
+  Model Name: Osmos 35B (Qwen4 35B liberated)
+  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel
+────────────────────────────────────────────────────────────────────────────────────────────────────
+~/workspace/rhubarb (main)
+0.0%/1.0M (auto)                                                   (inference-server) osmos35b • low

@@ -210,4 +210,67 @@ class ClaudeScreenReaderTest {
         assertTrue(work.working)
         assertEquals("accept-edits", work.mode)
     }
+
+    @Test fun piIdleNarrowAndWorkingFixtures() {
+        val idleLines = javaClass.classLoader!!.getResource("screens/pi-idle.txt")!!.readText().lines()
+        val idle = AgentProfiles.pi.read(idleLines)
+        assertNull(idle.prompt)
+        assertFalse(idle.working)
+        assertEquals("inference-server", idle.provider)
+        assertEquals("osmos35b", idle.model)
+        assertEquals("low", idle.effort)
+        assertEquals("0.0%/1.0M", idle.contextUsage)
+
+        val narrowLines = javaClass.classLoader!!.getResource("screens/pi-idle-narrow.txt")!!.readText().lines()
+        val narrow = AgentProfiles.pi.read(narrowLines)
+        assertNull(narrow.prompt)
+        assertFalse(narrow.working)
+        assertNull(narrow.provider)
+        assertEquals("osmos35b", narrow.model)
+        assertEquals("low", narrow.effort)
+
+        val workLines = javaClass.classLoader!!.getResource("screens/pi-working.txt")!!.readText().lines()
+        val work = AgentProfiles.pi.read(workLines)
+        assertNull(work.prompt)
+        assertTrue(work.working)
+        assertEquals("melious", work.provider)
+        assertEquals("kimi-k3", work.model)
+        assertEquals("high", work.effort)
+    }
+
+    @Test fun piTrustAndExtensionPromptsParseCleanly() {
+        val trustLines = javaClass.classLoader!!.getResource("screens/pi-trust-folder.txt")!!.readText().lines()
+        val trust = AgentProfiles.pi.read(trustLines)
+        val tp = trust.prompt!!
+        assertEquals("Trust project folder?", tp.question)
+        assertTrue(tp.permission)
+        assertFalse(tp.numbered)
+        assertEquals(5, tp.options.size)
+        assertEquals("Trust", tp.options[0].label)
+        assertTrue(tp.options[0].selected)
+        assertEquals("Do not trust (this session only)", tp.options[4].label)
+
+        val extLines = javaClass.classLoader!!.getResource("screens/pi-extension-select.txt")!!.readText().lines()
+        val ext = AgentProfiles.pi.read(extLines)
+        val ep = ext.prompt!!
+        assertEquals("Choose deployment target", ep.question)
+        assertFalse(ep.permission)
+        assertFalse(ep.numbered)
+        assertEquals(listOf("Staging", "Production", "Cancel"), ep.options.map { it.label })
+        assertTrue(ep.options[0].selected)
+        assertEquals("osmos35b", ext.model)
+        assertEquals("low", ext.effort)
+    }
+
+    @Test fun piSettingsAndModelOverlaysDoNotTriggerAnswerCard() {
+        val settingsLines = javaClass.classLoader!!.getResource("screens/pi-settings-open.txt")!!.readText().lines()
+        val settingsScreen = AgentProfiles.pi.read(settingsLines)
+        assertNull("Settings overlay must not trigger AnswerCard", settingsScreen.prompt)
+        assertEquals("osmos35b", settingsScreen.model)
+
+        val modelLines = javaClass.classLoader!!.getResource("screens/pi-model-open.txt")!!.readText().lines()
+        val modelScreen = AgentProfiles.pi.read(modelLines)
+        assertNull("Model overlay must not trigger AnswerCard", modelScreen.prompt)
+        assertEquals("osmos35b", modelScreen.model)
+    }
 }
