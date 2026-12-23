@@ -2,12 +2,13 @@ package dev.jwise.rhubarb
 
 import android.app.Application
 import android.content.Context
+import dev.jwise.rhubarb.rex.ConnState
 import dev.jwise.rhubarb.rex.RexControl
 import dev.jwise.rhubarb.rex.RexHub
 import dev.jwise.rhubarb.service.Notifier
-import dev.jwise.rhubarb.ssh.SshAuthProvider
 import dev.jwise.rhubarb.ssh.SshEndpoint
 import dev.jwise.rhubarb.ssh.SshKeyStore
+import dev.jwise.rhubarb.ssh.SshTunnel
 import dev.jwise.rhubarb.ssh.SshTunnelPool
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -46,10 +47,7 @@ class RexApp : Application() {
         instance = this
         settings = Settings(this)
         sshKeys = SshKeyStore(this)
-        RexControl.sshAuthProvider = object : SshAuthProvider {
-            override fun configureIdentities(jsch: com.jcraft.jsch.JSch) = sshKeys.attachIdentity(jsch)
-            override fun pinnedFingerprint(hostKeyId: String): String? = sshKeys.pinnedHostKey(hostKeyId)?.fingerprint
-        }
+        RexControl.sshAuthProvider = sshKeys.authProvider()
         notifier = Notifier(this)
         notifier.createChannels()
     }
@@ -81,6 +79,160 @@ class RexApp : Application() {
         serverUrl?.let { settings.rememberHost(settings.hostLabel.value ?: defaultHostLabel(), it) }
     }
 
+    /** Save and switch to a server, optionally attaching a per-server SSH key and reusing a warm tested tunnel. */
+    @Synchronized fun activateServer(
+        url: String,
+        label: String?,
+        sshKeyId: String? = null,
+        applySshKey: Boolean = false,
+        warmSshTunnel: SshTunnel? = null,
+    ) {
+        val normalized = RexControl.normalizeBase(url)
+        serverUrl?.let { prev ->
+            if (Settings.hostKey(prev) != Settings.hostKey(normalized)) {
+                settings.rememberHost(settings.hostLabel.value ?: defaultHostLabelFor(prev), prev)
+            }
+        }
+        val effectiveLabel = label?.trim()?.ifBlank { null }
+            ?: settings.savedHosts.value.firstOrNull { Settings.hostKey(it.second) == Settings.hostKey(normalized) }?.first
+            ?: defaultHostLabelFor(normalized)
+
+        _hub.value?.stop()
+        _hub.value = null
+        reconcileJob?.cancel()
+        notifier.cancelAllWorking()
+
+        if (applySshKey && SshEndpoint.isSsh(normalized)) {
+            sshKeys.setServerKey(normalized, sshKeyId)
+        }
+        if (warmSshTunnel != null) {
+            SshTunnelPool.adopt(warmSshTunnel, sshKeys.authProvider())
+        }
+
+        settings.setHostLabel(effectiveLabel)
+        settings.rememberHost(effectiveLabel, normalized)
+        prefs.edit().putString("server", normalized).apply()
+        if (holds > 0) ensureHub()
+    }
+
+    /** Save a new server and its optional per-server SSH key without switching away from the active server. */
+    @Synchronized fun saveServer(url: String, label: String?, sshKeyId: String?) {
+        val normalized = RexControl.normalizeBase(url)
+        val effectiveLabel = label?.trim()?.ifBlank { null } ?: defaultHostLabelFor(normalized)
+        settings.rememberHost(effectiveLabel, normalized)
+        if (SshEndpoint.isSsh(normalized)) {
+            sshKeys.setServerKey(normalized, sshKeyId)
+        }
+    }
+
+    /** Update an existing saved server's label, address, and attached SSH key (reconnecting if needed). */
+    @Synchronized fun saveEditedServer(
+        oldUrl: String,
+        newUrl: String,
+        newLabel: String?,
+        sshKeyId: String?,
+        warmSshTunnel: SshTunnel? = null,
+        switchToServer: Boolean = false,
+    ) {
+        val oldNorm = RexControl.normalizeBase(oldUrl)
+        val newNorm = RexControl.normalizeBase(newUrl)
+        val wasCurrent = serverUrl?.let { Settings.hostKey(it) == Settings.hostKey(oldNorm) } == true
+        val finalLabel = newLabel?.trim()?.ifBlank { null } ?: defaultHostLabelFor(newNorm)
+        val oldEffectiveKey = if (SshEndpoint.isSsh(oldNorm)) sshKeys.effectiveKey(oldNorm)?.id else null
+        val urlChanged = Settings.hostKey(oldNorm) != Settings.hostKey(newNorm)
+
+        settings.updateHost(oldNorm, finalLabel, newNorm)
+
+        if (urlChanged && SshEndpoint.isSsh(oldNorm)) {
+            sshKeys.clearServerKey(oldNorm)
+            SshTunnelPool.close(oldNorm)
+        }
+        if (SshEndpoint.isSsh(newNorm)) {
+            sshKeys.setServerKey(newNorm, sshKeyId)
+        }
+
+        if (wasCurrent || switchToServer) {
+            val newEffectiveKey = if (SshEndpoint.isSsh(newNorm)) sshKeys.effectiveKey(newNorm)?.id else null
+            val keyChanged = SshEndpoint.isSsh(newNorm) && (oldEffectiveKey != newEffectiveKey)
+            val failedNow = _hub.value?.state?.value is ConnState.Failed
+            if (wasCurrent && !urlChanged && !keyChanged && !failedNow && warmSshTunnel == null) {
+                settings.setHostLabel(finalLabel)
+            } else {
+                if (!wasCurrent) {
+                    serverUrl?.let { prev ->
+                        settings.rememberHost(settings.hostLabel.value ?: defaultHostLabelFor(prev), prev)
+                    }
+                }
+                _hub.value?.stop()
+                _hub.value = null
+                reconcileJob?.cancel()
+                notifier.cancelAllWorking()
+                if (warmSshTunnel != null) {
+                    SshTunnelPool.adopt(warmSshTunnel, sshKeys.authProvider())
+                }
+                settings.setHostLabel(finalLabel)
+                prefs.edit().putString("server", newNorm).apply()
+                if (holds > 0) ensureHub()
+            }
+        } else {
+            warmSshTunnel?.close()
+        }
+    }
+
+    /** Attach (or clear to default) the SSH key for a specific server, reconnecting if it is active and changed. */
+    @Synchronized fun attachSshKeyToServer(url: String, keyId: String?) {
+        val normalized = RexControl.normalizeBase(url)
+        val prevEffective = sshKeys.effectiveKey(normalized)?.id
+        sshKeys.setServerKey(normalized, keyId)
+        val newEffective = sshKeys.effectiveKey(normalized)?.id
+        val isCurrent = serverUrl?.let { Settings.hostKey(it) == Settings.hostKey(normalized) } == true
+        if (isCurrent && (prevEffective != newEffective || _hub.value?.state?.value is ConnState.Failed)) {
+            reconnectCurrentServer()
+        }
+    }
+
+    /** Update the global default fallback SSH key and reconnect if the active server relies on it. */
+    @Synchronized fun setDefaultSshKey(keyId: String) {
+        val cur = serverUrl
+        val prevEffective = cur?.takeIf(SshEndpoint::isSsh)?.let { sshKeys.effectiveKey(it)?.id }
+        sshKeys.setDefaultKey(keyId)
+        val newEffective = cur?.takeIf(SshEndpoint::isSsh)?.let { sshKeys.effectiveKey(it)?.id }
+        if (cur != null && prevEffective != newEffective) {
+            reconnectCurrentServer()
+        }
+    }
+
+    /** Delete an SSH key, clean up server assignments, and reconnect if the active server was affected. */
+    @Synchronized fun deleteSshKey(keyId: String) {
+        val cur = serverUrl
+        val prevEffective = cur?.takeIf(SshEndpoint::isSsh)?.let { sshKeys.effectiveKey(it)?.id }
+        sshKeys.deleteKey(keyId)
+        val newEffective = cur?.takeIf(SshEndpoint::isSsh)?.let { sshKeys.effectiveKey(it)?.id }
+        if (cur != null && prevEffective != newEffective) {
+            reconnectCurrentServer()
+        }
+    }
+
+    /** Remove a saved host along with any per-server SSH key binding and pooled tunnel. */
+    @Synchronized fun forgetServer(url: String) {
+        settings.forgetHost(url)
+        if (SshEndpoint.isSsh(url)) {
+            sshKeys.clearServerKey(url)
+            SshTunnelPool.close(url)
+        }
+    }
+
+    /** Tear down and recreate the current RexHub connection (and its SSH tunnel if applicable). */
+    @Synchronized fun reconnectCurrentServer() {
+        val url = serverUrl ?: return
+        _hub.value?.stop()
+        _hub.value = null
+        reconcileJob?.cancel()
+        notifier.cancelAllWorking()
+        if (SshEndpoint.isSsh(url)) SshTunnelPool.close(url)
+        if (holds > 0) ensureHub()
+    }
+
     /** Known hosts: ones this phone has used, plus the connected server's own hosts list. */
     fun knownHosts(fromServer: List<Pair<String, String>>): List<Pair<String, String>> {
         val cur = serverUrl?.let { (settings.hostLabel.value ?: defaultHostLabel()) to it }
@@ -89,11 +241,15 @@ class RexApp : Application() {
             .distinctBy { Settings.hostKey(it.second) }
     }
 
-    /** A readable default name for the server: its Tailscale device name or SSH hostname. */
-    fun defaultHostLabel(): String {
-        val raw = serverUrl ?: return "Rex"
+    /** A readable default name for the current server: its Tailscale device name or SSH hostname. */
+    fun defaultHostLabel(): String = defaultHostLabelFor(serverUrl)
+
+    /** A readable default name for any server address: its Tailscale device name or SSH hostname. */
+    fun defaultHostLabelFor(raw: String?): String {
+        if (raw.isNullOrBlank()) return "Rex"
         SshEndpoint.parse(raw)?.let { return it.host.substringBefore('.') }
-        return raw.removePrefix("https://").removePrefix("wss://").substringBefore('.').removeSuffix("-rex")
+        return raw.removePrefix("https://").removePrefix("wss://").removePrefix("http://").removePrefix("ws://")
+            .substringBefore('/').substringBefore(':').substringBefore('.').removeSuffix("-rex").ifBlank { "Rex" }
     }
 
     @Synchronized fun acquire(): RexHub? {

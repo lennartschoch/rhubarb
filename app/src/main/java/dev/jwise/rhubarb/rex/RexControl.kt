@@ -26,6 +26,7 @@ import dev.jwise.rhubarb.ssh.SshCommandException
 import dev.jwise.rhubarb.ssh.SshEndpoint
 import dev.jwise.rhubarb.ssh.SshHostKeyChallenge
 import dev.jwise.rhubarb.ssh.SshHostKeyException
+import dev.jwise.rhubarb.ssh.SshTunnel
 import dev.jwise.rhubarb.ssh.SshTunnelPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -69,6 +70,8 @@ class RexControl(
     /** The client's label, shown in Rex's client lists (e.g. "Pixel 9"). */
     private val clientLabel: () -> String? = { null },
     private val onConnected: suspend (RexControl, ConnState.Connected) -> Unit = { _, _ -> },
+    /** Optional isolated SSH tunnel for testing a server/key pair before adopting into [SshTunnelPool]. */
+    private val isolatedSshTunnel: SshTunnel? = null,
 ) {
     companion object {
         const val API_REVISION = 13
@@ -159,8 +162,12 @@ class RexControl(
         // Close frame => server ends our client immediately (no 60s grace).
         ws?.close(1000, "bye")
         ws = null
-        if (closeSshTunnel && SshEndpoint.isSsh(baseUrl)) {
-            SshTunnelPool.close(baseUrl)
+        if (closeSshTunnel) {
+            if (isolatedSshTunnel != null) {
+                isolatedSshTunnel.close()
+            } else if (SshEndpoint.isSsh(baseUrl)) {
+                SshTunnelPool.close(baseUrl)
+            }
         }
         failPending("stopped")
         _state.value = ConnState.Idle
@@ -200,7 +207,7 @@ class RexControl(
             .header("Sec-WebSocket-Protocol", "rex.control.v1")
             .build()
         val factory = try {
-            sockets(baseUrl)
+            isolatedSshTunnel?.http ?: sockets(baseUrl)
         } catch (e: SshAuthException) {
             closed.complete(CloseOutcome(e.message ?: "SSH auth error", fatal = true))
             return
@@ -300,7 +307,7 @@ class RexControl(
             }
             cur = cur.cause
         }
-        return SshTunnelPool.getIfPresent(base)?.lastFailure()
+        return isolatedSshTunnel?.lastFailure() ?: SshTunnelPool.getIfPresent(base)?.lastFailure()
     }
 
     private fun failPending(reason: String) {

@@ -20,9 +20,16 @@ data class SshEndpoint(
             return if (user.isNotEmpty()) "ssh://$user@$h$p" else "ssh://$h$p"
         }
 
+    /** Canonical case-normalized identifier for per-server settings (e.g. client SSH key binding). */
+    val serverKey: String
+        get() = canonicalUrl.lowercase()
+
     companion object {
         fun isSsh(url: String?): Boolean =
             url?.trim()?.startsWith("ssh://", ignoreCase = true) == true
+
+        /** Canonical per-server key for an `ssh://` URL, or null if not a valid SSH endpoint. */
+        fun serverKey(url: String?): String? = url?.let(::parse)?.serverKey
 
         /**
          * Parse `ssh://user@host[:port]` or `ssh://host[:port]` (also IPv6 `ssh://user@[::1]:2222`).

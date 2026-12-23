@@ -64,6 +64,30 @@ class Settings(private val ctx: Context) {
         val list = _savedHosts.value.filter { hostKey(it.second) != key } + (label to url)
         p.edit().putString("hosts", encodeHosts(list)).apply(); _savedHosts.value = list
     }
+    /** Update an existing saved host's label and/or URL in place without leaving duplicates behind. */
+    fun updateHost(oldUrl: String, newLabel: String, newUrl: String) {
+        val oldKey = hostKey(oldUrl)
+        val newKey = hostKey(newUrl)
+        if (newKey in _hiddenHosts.value) {
+            val hidden = _hiddenHosts.value - newKey
+            p.edit().putStringSet("hidden_hosts", hidden).apply(); _hiddenHosts.value = hidden
+        }
+        val cur = _savedHosts.value
+        val idx = cur.indexOfFirst { hostKey(it.second) == oldKey }
+        val list = if (idx >= 0) {
+            buildList {
+                cur.forEachIndexed { i, item ->
+                    when {
+                        i == idx -> add(newLabel to newUrl)
+                        hostKey(item.second) != newKey -> add(item)
+                    }
+                }
+            }
+        } else {
+            cur.filter { hostKey(it.second) != newKey } + (newLabel to newUrl)
+        }
+        p.edit().putString("hosts", encodeHosts(list)).apply(); _savedHosts.value = list
+    }
     /** Forget a host: drop it from this phone's list, and hide it if the server's own list has it. */
     fun forgetHost(url: String) {
         val list = _savedHosts.value.filter { hostKey(it.second) != hostKey(url) }
@@ -166,8 +190,11 @@ class Settings(private val ctx: Context) {
     }
 
     companion object {
-        /** Compare servers by host name, ignoring scheme and trailing slashes. */
-        fun hostKey(url: String) = url.trim().lowercase().substringAfter("://").substringBefore('/').trimEnd('/')
+        /** Compare servers by normalized address, ignoring scheme, default SSH port 22, and trailing slashes. */
+        fun hostKey(url: String): String {
+            val canonical = dev.jwise.rhubarb.ssh.SshEndpoint.parse(url)?.canonicalUrl ?: url
+            return canonical.trim().lowercase().substringAfter("://").substringBefore('/').trimEnd('/')
+        }
         private fun decodeSeen(s: String?): Map<String, String> = try {
             val o = org.json.JSONObject(s ?: "{}")
             o.keys().asSequence().associateWith { o.getString(it) }

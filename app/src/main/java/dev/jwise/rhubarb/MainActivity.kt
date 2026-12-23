@@ -169,14 +169,18 @@ private fun AppNav(deepLink: MutableStateFlow<Pair<String, String>?>) {
     // "add" from Home's host list, "change" from Settings; null when the sheet is closed.
     var serverSheet by remember { mutableStateOf<String?>(null) }
     serverSheet?.let { mode ->
+        val curUrl = RexApp.instance.serverUrl.orEmpty()
+        val curLabel = RexApp.instance.settings.hostLabel.value ?: RexApp.instance.defaultHostLabel()
         AddServerSheet(
-            title = if (mode == "change") "Change server" else "Add server",
-            initialUrl = if (mode == "change") RexApp.instance.serverUrl.orEmpty() else "",
+            title = if (mode == "change") "Edit server" else "Add server",
+            initialUrl = if (mode == "change") curUrl else "",
+            initialLabel = if (mode == "change") curLabel else "",
+            editingUrl = if (mode == "change" && curUrl.isNotBlank()) curUrl else null,
             onDismiss = { serverSheet = null },
             onSaved = {
                 serverSheet = null
                 hasServer = true
-                nav.popBackStack("home", inclusive = false)
+                if (mode != "change") nav.popBackStack("home", inclusive = false)
             },
         )
     }

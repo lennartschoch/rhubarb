@@ -41,6 +41,7 @@ import dev.jwise.rhubarb.ThemeMode
 import dev.jwise.rhubarb.service.DistributorInfo
 import dev.jwise.rhubarb.service.UnifiedPushManager
 import dev.jwise.rhubarb.service.WatchService
+import dev.jwise.rhubarb.ssh.SshEndpoint
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
@@ -67,9 +68,16 @@ fun SettingsScreen(onBack: () -> Unit, onChangeServer: () -> Unit) {
     var notifyDone by remember { mutableStateOf(app.notifyDone) }
     var editing by remember { mutableStateOf<String?>(null) } // "host" | "device"
     var showSshKeys by remember { mutableStateOf(false) }
+    var editingHost by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var pickingKeyForHost by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var addingServer by remember { mutableStateOf(false) }
     val sshKeys by app.sshKeys.keys.collectAsState()
     val sshDefaultKeyId by app.sshKeys.defaultKeyId.collectAsState()
+    val sshServerKeyIds by app.sshKeys.serverKeyIds.collectAsState()
     val activeSshKey = remember(sshKeys, sshDefaultKeyId) { app.sshKeys.activeKey() }
+    val currentServerKey = remember(sshKeys, sshDefaultKeyId, sshServerKeyIds, app.serverUrl) {
+        app.serverUrl?.takeIf(SshEndpoint::isSsh)?.let { app.sshKeys.effectiveKey(it) }
+    }
     var forgetting by remember { mutableStateOf<Pair<String, String>?>(null) }
     val hub by app.hub.collectAsState()
     var serverInfo by remember { mutableStateOf<Map<String, String>?>(null) }
@@ -100,9 +108,21 @@ fun SettingsScreen(onBack: () -> Unit, onChangeServer: () -> Unit) {
                 supporting = { Text(app.serverUrl?.let(::displayAddress) ?: "Not set", maxLines = 1,
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) })
             GroupItem(2, 4, onClick = { showSshKeys = true },
-                leading = { Icon(Sym.Lan, null) },
+                leading = { Icon(Sym.Key, null) },
                 headline = { Text("SSH keys & host keys") },
-                supporting = { Text(activeSshKey?.let { "${it.label} (${it.algorithm})" } ?: "Generate Ed25519 or P-256 key") })
+                supporting = {
+                    val curUrl = app.serverUrl
+                    val detail = when {
+                        curUrl != null && SshEndpoint.isSsh(curUrl) && currentServerKey != null -> {
+                            val assigned = app.sshKeys.assignedKeyId(curUrl) != null
+                            val scopeTag = if (assigned) "this server" else "default"
+                            "${currentServerKey.label} ($scopeTag) · ${plural(sshKeys.size, "key")}"
+                        }
+                        activeSshKey != null -> "${plural(sshKeys.size, "key")} · default: ${activeSshKey.label}"
+                        else -> "Generate Ed25519 or P-256 key"
+                    }
+                    Text(detail, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                })
             GroupItem(3, 4, onClick = { editing = "device" },
                 leading = { Icon(Sym.Badge, null) },
                 headline = { Text("Device name") },
@@ -112,6 +132,7 @@ fun SettingsScreen(onBack: () -> Unit, onChangeServer: () -> Unit) {
             val hosts = rememberKnownHosts()
             hosts.forEachIndexed { i, (label, url) ->
                 val current = isCurrentHost(url)
+                val isSsh = SshEndpoint.isSsh(url)
                 // Swipe a saved host left to forget it (asks first), like closing a tab on Home.
                 val swipe = androidx.compose.material3.rememberSwipeToDismissBoxState()
                 androidx.compose.runtime.LaunchedEffect(swipe.currentValue) {
@@ -128,7 +149,7 @@ fun SettingsScreen(onBack: () -> Unit, onChangeServer: () -> Unit) {
                             SwipeBackground(Sym.DeleteForever, "Forget", MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer)
                     },
                 ) {
-                GroupItem(i, hosts.size,
+                GroupItem(i, hosts.size + 1,
                     onClick = { if (!current) app.switchServer(url, label) },
                     // Hold a saved host (not the one in use) to forget it.
                     onLongClick = if (!current) ({ forgetting = label to url }) else null,
@@ -138,10 +159,34 @@ fun SettingsScreen(onBack: () -> Unit, onChangeServer: () -> Unit) {
                     },
                     headline = { Text(label, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
                     supporting = {
-                        Text(displayAddress(url), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                        Column {
+                            Text(displayAddress(url), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                            if (isSsh) {
+                                ServerKeyChip(
+                                    url = url,
+                                    keys = sshKeys,
+                                    defaultKeyId = sshDefaultKeyId,
+                                    serverKeyIds = sshServerKeyIds,
+                                    onClick = { pickingKeyForHost = label to url },
+                                )
+                            }
+                        }
+                    },
+                    trailing = {
+                        IconButton(onClick = { editingHost = label to url }) {
+                            Icon(Sym.Edit, "Edit $label")
+                        }
                     })
                 }
             }
+            GroupItem(
+                hosts.size,
+                hosts.size + 1,
+                onClick = { addingServer = true },
+                leading = { Icon(Sym.Add, null, tint = MaterialTheme.colorScheme.primary) },
+                headline = { Text("Add server", color = MaterialTheme.colorScheme.primary) },
+                supporting = { Text("Pair a server address with its SSH key") },
+            )
             if (hosts.any { (_, u) -> !isCurrentHost(u) }) {
                 Text("Swipe a host left to forget it", style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 32.dp, top = 6.dp))
@@ -308,6 +353,40 @@ fun SettingsScreen(onBack: () -> Unit, onChangeServer: () -> Unit) {
         SshKeySheet(onDismiss = { showSshKeys = false })
     }
 
+    editingHost?.let { (label, url) ->
+        AddServerSheet(
+            title = "Edit server",
+            initialUrl = url,
+            initialLabel = label,
+            editingUrl = url,
+            onDismiss = { editingHost = null },
+            onSaved = { editingHost = null },
+        )
+    }
+
+    pickingKeyForHost?.let { (label, url) ->
+        val currentAssigned = app.sshKeys.assignedKeyId(url)
+        SshKeySheet(
+            onDismiss = { pickingKeyForHost = null },
+            forServerUrl = url,
+            forServerLabel = label,
+            selectedKeyId = currentAssigned,
+            onSelectKey = { keyId ->
+                app.attachSshKeyToServer(url, keyId)
+                pickingKeyForHost = null
+            },
+        )
+    }
+
+    if (addingServer) {
+        AddServerSheet(
+            title = "Add server",
+            initialUrl = "",
+            onDismiss = { addingServer = false },
+            onSaved = { addingServer = false },
+        )
+    }
+
     pickDistributor?.let { dists ->
         AlertDialog(
             onDismissRequest = { pickDistributor = null },
@@ -348,7 +427,7 @@ fun SettingsScreen(onBack: () -> Unit, onChangeServer: () -> Unit) {
             onDismissRequest = { forgetting = null },
             title = { Text("Forget $label?") },
             text = { Text("You can add it again later.") },
-            confirmButton = { TextButton(onClick = { st.forgetHost(url); forgetting = null }) { Text("Forget") } },
+            confirmButton = { TextButton(onClick = { app.forgetServer(url); forgetting = null }) { Text("Forget") } },
             dismissButton = { TextButton(onClick = { forgetting = null }) { Text("Cancel") } },
         )
     }

@@ -6,8 +6,11 @@ import android.content.Context
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,10 +20,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -49,9 +54,36 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.jwise.rhubarb.RexApp
+import dev.jwise.rhubarb.ssh.SshEndpoint
 import dev.jwise.rhubarb.ssh.SshHostKeyChallenge
 import dev.jwise.rhubarb.ssh.SshKeyKind
 import dev.jwise.rhubarb.ssh.SshKeyMeta
+
+internal fun copySshText(ctx: Context, label: String, text: String) {
+    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+    Toast.makeText(ctx, "Copied $label", Toast.LENGTH_SHORT).show()
+}
+
+internal fun suggestedSshKeyLabel(
+    serverHint: String?,
+    algSuffix: String,
+    existingLabels: Set<String>,
+): String {
+    val slug = serverHint?.trim()
+        ?.lowercase()
+        ?.replace(Regex("[^a-z0-9._-]+"), "-")
+        ?.trim('-')
+        ?.take(24)
+        ?.ifEmpty { null }
+        ?: "rhubarb"
+    val base = "$slug-$algSuffix"
+    val lower = existingLabels.map { it.lowercase() }.toSet()
+    if (base.lowercase() !in lower) return base
+    var n = 2
+    while ("$base-$n".lowercase() in lower) n++
+    return "$base-$n"
+}
 
 /**
  * Fail-closed SHA-256 host key confirmation dialog. Shown on first SSH connect or if a server's
@@ -124,22 +156,53 @@ fun HostKeyConfirmDialog(
     )
 }
 
-/** Bottom sheet to generate/import/select SSH keys (Ed25519 + Android Keystore P-256) and view pinned hosts. */
+/**
+ * Bottom sheet to manage SSH keys (generate, import, rename/edit, delete, attach to servers,
+ * view pinned host keys) OR pick/attach a key for a specific server when [onSelectKey] is set.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SshKeySheet(onDismiss: () -> Unit) {
+fun SshKeySheet(
+    onDismiss: () -> Unit,
+    forServerUrl: String? = null,
+    forServerLabel: String? = null,
+    selectedKeyId: String? = null,
+    onSelectKey: ((String?) -> Unit)? = null,
+) {
     val ctx = LocalContext.current
-    val store = RexApp.instance.sshKeys
+    val app = RexApp.instance
+    val store = app.sshKeys
     val keys by store.keys.collectAsState()
     val defaultId by store.defaultKeyId.collectAsState()
+    val serverKeyIds by store.serverKeyIds.collectAsState()
     val pinned by store.pinnedHosts.collectAsState()
-    var importing by remember { mutableStateOf(false) }
+    val knownHosts = rememberKnownHosts()
 
-    fun copyText(label: String, text: String) {
-        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText(label, text))
-        Toast.makeText(ctx, "Copied $label", Toast.LENGTH_SHORT).show()
+    val pickerMode = onSelectKey != null
+    val sshHosts = remember(knownHosts) { knownHosts.filter { (_, url) -> SshEndpoint.isSsh(url) } }
+    val labelByServerKey = remember(sshHosts) {
+        sshHosts.mapNotNull { (label, url) -> SshEndpoint.serverKey(url)?.let { it to label } }.toMap()
     }
+    val effectiveDefaultId = remember(keys, defaultId) {
+        keys.firstOrNull { it.id == defaultId }?.id ?: keys.firstOrNull()?.id
+    }
+    val defaultKey = remember(keys, effectiveDefaultId) { keys.firstOrNull { it.id == effectiveDefaultId } }
+
+    var creatingKind by remember { mutableStateOf<SshKeyKind?>(null) }
+    var importing by remember { mutableStateOf(false) }
+    var editingKey by remember { mutableStateOf<SshKeyMeta?>(null) }
+    var attachingKey by remember { mutableStateOf<SshKeyMeta?>(null) }
+    var deletingKey by remember { mutableStateOf<SshKeyMeta?>(null) }
+
+    val serverTitle = forServerLabel?.trim()?.ifBlank { null }
+        ?: forServerUrl?.let(::displayAddress)
+    val serverNameHint = forServerLabel?.trim()?.ifBlank { null }
+        ?: forServerUrl?.let { SshEndpoint.parse(it)?.host?.substringBefore('.') }
+
+    fun attachedLabelsFor(keyId: String): List<String> =
+        serverKeyIds.entries
+            .filter { it.value == keyId }
+            .map { (sk, _) -> labelByServerKey[sk] ?: displayAddress(sk) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -152,64 +215,112 @@ fun SshKeySheet(onDismiss: () -> Unit) {
                 .padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("SSH Keys", style = MaterialTheme.typography.headlineSmall)
             Text(
-                "Generate an Ed25519 key (encrypted with Android Keystore) or a hardware-backed ECDSA P-256 key, " +
-                    "then add its public key to your server's authorized_keys.",
+                if (pickerMode && serverTitle != null) "SSH key for $serverTitle" else "SSH Keys",
+                style = MaterialTheme.typography.headlineSmall,
+            )
+            Text(
+                if (pickerMode) {
+                    val addr = forServerUrl?.let(::displayAddress)?.let { "$it · " }.orEmpty()
+                    "${addr}Choose an existing key or create one dedicated to this server. Other servers keep their own keys."
+                } else {
+                    "Each SSH server can have its own key or fall back to the default key. Copy any key's public line into your server's authorized_keys."
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilledTonalButton(
-                    onClick = {
-                        runCatching {
-                            val k = store.generateEd25519Key("rhubarb-ed25519")
-                            store.setDefaultKey(k.id)
-                            copyText("public key", k.publicKeyOpenSsh)
-                        }.onFailure { Toast.makeText(ctx, "Keygen failed: ${it.message}", Toast.LENGTH_LONG).show() }
-                    },
+                    onClick = { creatingKind = SshKeyKind.PEM_ENCRYPTED },
                     modifier = Modifier.weight(1f),
-                ) { Text("New Ed25519") }
+                ) {
+                    Icon(Sym.Add, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("New Ed25519")
+                }
 
                 FilledTonalButton(
-                    onClick = {
-                        runCatching {
-                            val k = store.generateKeystoreP256Key("rhubarb-p256")
-                            store.setDefaultKey(k.id)
-                            copyText("public key", k.publicKeyOpenSsh)
-                        }.onFailure { Toast.makeText(ctx, "Keystore P-256 failed: ${it.message}", Toast.LENGTH_LONG).show() }
-                    },
+                    onClick = { creatingKind = SshKeyKind.ANDROID_KEYSTORE_P256 },
                     modifier = Modifier.weight(1f),
-                ) { Text("New P-256") }
+                ) {
+                    Icon(Sym.Shield, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("New P-256")
+                }
             }
 
             OutlinedButton(onClick = { importing = true }, modifier = Modifier.fillMaxWidth()) {
-                Icon(Sym.Add, null, Modifier.size(18.dp))
+                Icon(Sym.Key, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
                 Text("Import OpenSSH Private Key")
             }
 
             if (keys.isEmpty()) {
-                Text(
-                    "No SSH keys yet.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(vertical = 8.dp),
-                )
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        "No SSH keys yet. Generate an Ed25519 / hardware P-256 key or import an OpenSSH private key above.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(14.dp),
+                    )
+                }
             } else {
+                if (pickerMode) {
+                    val useDefaultSelected = selectedKeyId == null
+                    Surface(
+                        onClick = { onSelectKey(null) },
+                        color = if (useDefaultSelected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                if (useDefaultSelected) Sym.CheckCircleFilled else Sym.CheckCircle,
+                                contentDescription = if (useDefaultSelected) "Selected" else "Use default key",
+                                tint = if (useDefaultSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(22.dp),
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text("Use default key", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    defaultKey?.let { "Currently ${it.label} (${it.algorithm})" } ?: "Follows global default key",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+
                 keys.forEach { k ->
+                    val isDefault = k.id == effectiveDefaultId
+                    val isSelectedForServer = pickerMode && selectedKeyId == k.id
+                    val attached = attachedLabelsFor(k.id)
                     SshKeyCard(
                         key = k,
-                        active = k.id == defaultId || (defaultId == null && k == keys.first()),
-                        onSelect = { store.setDefaultKey(k.id) },
-                        onCopyPublic = { copyText("public key", k.publicKeyOpenSsh) },
-                        onDelete = { store.deleteKey(k.id) },
+                        pickerMode = pickerMode,
+                        selected = isSelectedForServer,
+                        isDefault = isDefault,
+                        attachedServers = attached,
+                        canAttachServers = !pickerMode && sshHosts.isNotEmpty(),
+                        onSelect = { onSelectKey?.invoke(k.id) },
+                        onCopyPublic = { copySshText(ctx, "public key", k.publicKeyOpenSsh) },
+                        onAttachServers = { attachingKey = k },
+                        onEdit = { editingKey = k },
+                        onDelete = { deletingKey = k },
                     )
                 }
             }
 
-            if (pinned.isNotEmpty()) {
+            if (pinned.isNotEmpty() && !pickerMode) {
                 HorizontalDivider(Modifier.padding(vertical = 4.dp))
                 Text("Pinned Host Keys", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
                 pinned.values.forEach { p ->
@@ -243,66 +354,432 @@ fun SshKeySheet(onDismiss: () -> Unit) {
         }
     }
 
+    creatingKind?.let { kind ->
+        val algSuffix = if (kind == SshKeyKind.ANDROID_KEYSTORE_P256) "p256" else "ed25519"
+        val suggested = suggestedSshKeyLabel(serverNameHint, algSuffix, keys.map { it.label }.toSet())
+        CreateSshKeyDialog(
+            kind = kind,
+            initialLabel = suggested,
+            onDismiss = { creatingKind = null },
+            onCreated = { meta ->
+                creatingKind = null
+                copySshText(ctx, "public key", meta.publicKeyOpenSsh)
+                if (pickerMode) {
+                    onSelectKey(meta.id)
+                }
+            },
+        )
+    }
+
     if (importing) {
+        val suggested = serverNameHint?.let { suggestedSshKeyLabel(it, "key", keys.map { k -> k.label }.toSet()) }.orEmpty()
         ImportSshKeyDialog(
+            initialLabel = suggested,
             onDismiss = { importing = false },
             onImported = { meta ->
-                store.setDefaultKey(meta.id)
                 importing = false
                 Toast.makeText(ctx, "Imported ${meta.label}", Toast.LENGTH_SHORT).show()
+                if (pickerMode) {
+                    onSelectKey(meta.id)
+                }
             },
+        )
+    }
+
+    editingKey?.let { key ->
+        EditSshKeyDialog(
+            key = key,
+            isDefault = key.id == effectiveDefaultId,
+            onDismiss = { editingKey = null },
+            onSave = { newLabel, makeDefault ->
+                if (newLabel != key.label) store.renameKey(key.id, newLabel)
+                if (makeDefault && key.id != effectiveDefaultId) app.setDefaultSshKey(key.id)
+                editingKey = null
+            },
+            onCopyPublic = { copySshText(ctx, "public key", key.publicKeyOpenSsh) },
+        )
+    }
+
+    attachingKey?.let { key ->
+        AttachServersToKeyDialog(
+            key = key,
+            sshHosts = sshHosts,
+            serverKeyIds = serverKeyIds,
+            onDismiss = { attachingKey = null },
+            onToggleServer = { url, attach ->
+                app.attachSshKeyToServer(url, if (attach) key.id else null)
+            },
+        )
+    }
+
+    deletingKey?.let { key ->
+        val attached = attachedLabelsFor(key.id)
+        AlertDialog(
+            onDismissRequest = { deletingKey = null },
+            icon = { Icon(Sym.DeleteForever, null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text("Delete ${key.label}?") },
+            text = {
+                val impact = if (attached.isNotEmpty()) {
+                    "Currently attached to: ${attached.joinToString(", ")}. Those servers will fall back to the default key.\n\n"
+                } else {
+                    ""
+                }
+                Text("${impact}The private key will be permanently removed from this phone.")
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    onClick = {
+                        app.deleteSshKey(key.id)
+                        if (pickerMode && selectedKeyId == key.id) {
+                            onSelectKey(null)
+                        }
+                        deletingKey = null
+                    },
+                ) { Text("Delete") }
+            },
+            dismissButton = { TextButton(onClick = { deletingKey = null }) { Text("Cancel") } },
         )
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SshKeyCard(
     key: SshKeyMeta,
-    active: Boolean,
+    pickerMode: Boolean,
+    selected: Boolean,
+    isDefault: Boolean,
+    attachedServers: List<String>,
+    canAttachServers: Boolean,
     onSelect: () -> Unit,
     onCopyPublic: () -> Unit,
+    onAttachServers: () -> Unit,
+    onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    val bg = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer
     Surface(
-        onClick = onSelect,
-        color = if (active) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+        onClick = if (pickerMode) onSelect else onEdit,
+        color = bg,
         shape = MaterialTheme.shapes.medium,
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(
-                if (active) Sym.CheckCircleFilled else Sym.CheckCircle,
-                contentDescription = if (active) "Active key" else "Select key",
-                tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(22.dp),
-            )
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                val badge = if (key.kind == SshKeyKind.ANDROID_KEYSTORE_P256) "Hardware Keystore" else "Encrypted"
-                Text("${key.label} · $badge", style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(
-                    "${key.algorithm} · ${key.fingerprint}",
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    when {
+                        pickerMode && selected -> Sym.CheckCircleFilled
+                        pickerMode -> Sym.CheckCircle
+                        else -> Sym.Key
+                    },
+                    contentDescription = if (selected) "Selected key" else null,
+                    tint = if (selected || (!pickerMode && isDefault)) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(22.dp),
                 )
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            key.label,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (isDefault) {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                            ) {
+                                Text(
+                                    "Default",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
+                    val badge = if (key.kind == SshKeyKind.ANDROID_KEYSTORE_P256) "Hardware P-256" else "Encrypted"
+                    Text(
+                        "$badge · ${key.algorithm}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        key.fingerprint,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (attachedServers.isNotEmpty()) {
+                        Text(
+                            "Servers: ${attachedServers.joinToString(", ")}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    } else if (!pickerMode) {
+                        Text(
+                            if (isDefault) "Fallback for servers without a dedicated key" else "Not attached to any server",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                if (pickerMode) {
+                    IconButton(onClick = onCopyPublic) { Icon(Sym.ContentCopy, "Copy public key") }
+                    IconButton(onClick = onEdit) { Icon(Sym.Edit, "Edit key") }
+                    IconButton(onClick = onDelete) { Icon(Sym.DeleteForever, "Delete key") }
+                }
             }
-            IconButton(onClick = onCopyPublic) { Icon(Sym.ContentCopy, "Copy public key") }
-            IconButton(onClick = onDelete) { Icon(Sym.DeleteForever, "Delete key") }
+
+            if (!pickerMode) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    TextButton(onClick = onCopyPublic) {
+                        Icon(Sym.ContentCopy, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Copy pubkey")
+                    }
+                    if (canAttachServers) {
+                        TextButton(onClick = onAttachServers) {
+                            Icon(Sym.Dns, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Attach servers")
+                        }
+                    }
+                    TextButton(onClick = onEdit) {
+                        Icon(Sym.Edit, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Edit")
+                    }
+                    TextButton(
+                        onClick = onDelete,
+                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    ) {
+                        Icon(Sym.DeleteForever, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Delete")
+                    }
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun ImportSshKeyDialog(
+internal fun CreateSshKeyDialog(
+    kind: SshKeyKind,
+    initialLabel: String,
+    onDismiss: () -> Unit,
+    onCreated: (SshKeyMeta) -> Unit,
+) {
+    val store = RexApp.instance.sshKeys
+    var label by remember(initialLabel) { mutableStateOf(initialLabel) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val isP256 = kind == SshKeyKind.ANDROID_KEYSTORE_P256
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(if (isP256) Sym.Shield else Sym.Key, null) },
+        title = { Text(if (isP256) "New Hardware P-256 Key" else "New Ed25519 Key") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    if (isP256) {
+                        "Generated directly inside Android Keystore. The public key will be copied to your clipboard."
+                    } else {
+                        "Encrypted at rest with Android Keystore AES-256-GCM. The public key will be copied to your clipboard."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                OutlinedTextField(
+                    value = label,
+                    onValueChange = { label = it.take(48); error = null },
+                    label = { Text("Key name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (error != null) {
+                    Text(error!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = label.isNotBlank(),
+                onClick = {
+                    runCatching {
+                        if (isP256) store.generateKeystoreP256Key(label.trim())
+                        else store.generateEd25519Key(label.trim())
+                    }.onSuccess(onCreated).onFailure { error = it.message ?: "Key generation failed" }
+                },
+            ) { Text("Generate") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun EditSshKeyDialog(
+    key: SshKeyMeta,
+    isDefault: Boolean,
+    onDismiss: () -> Unit,
+    onSave: (newLabel: String, makeDefault: Boolean) -> Unit,
+    onCopyPublic: () -> Unit,
+) {
+    var label by remember(key.id) { mutableStateOf(key.label) }
+    var makeDefault by remember(key.id, isDefault) { mutableStateOf(isDefault) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Sym.Key, null) },
+        title = { Text("Edit SSH Key") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(
+                    value = label,
+                    onValueChange = { label = it.take(48) },
+                    label = { Text("Key name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Public key (${key.algorithm})", style = MaterialTheme.typography.labelMedium)
+                        Text(
+                            key.publicKeyOpenSsh,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            TextButton(onClick = onCopyPublic) {
+                                Icon(Sym.ContentCopy, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Copy public key")
+                            }
+                        }
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = !isDefault) { makeDefault = !makeDefault },
+                ) {
+                    Checkbox(
+                        checked = makeDefault,
+                        onCheckedChange = if (isDefault) null else { { makeDefault = it } },
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Column {
+                        Text("Default fallback key", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            if (isDefault) "Already the default fallback for unassigned servers"
+                            else "Used by SSH servers that don't have a dedicated key",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = label.isNotBlank(),
+                onClick = { onSave(label.trim(), makeDefault) },
+            ) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun AttachServersToKeyDialog(
+    key: SshKeyMeta,
+    sshHosts: List<Pair<String, String>>,
+    serverKeyIds: Map<String, String>,
+    onDismiss: () -> Unit,
+    onToggleServer: (url: String, attach: Boolean) -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Sym.Dns, null) },
+        title = { Text("Attach ${key.label}") },
+        text = {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    "Choose which SSH servers should authenticate with this key.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
+                sshHosts.forEach { (label, url) ->
+                    val sk = SshEndpoint.serverKey(url)
+                    val assignedId = sk?.let { serverKeyIds[it] }
+                    val checked = assignedId == key.id
+                    val otherKey = assignedId?.takeIf { it != key.id }?.let { RexApp.instance.sshKeys.keyById(it) }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onToggleServer(url, !checked) }
+                            .padding(vertical = 6.dp),
+                    ) {
+                        Checkbox(checked = checked, onCheckedChange = { onToggleServer(url, it) })
+                        Spacer(Modifier.width(8.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(label, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                displayAddress(url),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (otherKey != null) {
+                                Text(
+                                    "Currently using ${otherKey.label}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } },
+    )
+}
+
+@Composable
+internal fun ImportSshKeyDialog(
+    initialLabel: String = "",
     onDismiss: () -> Unit,
     onImported: (SshKeyMeta) -> Unit,
 ) {
     val ctx = LocalContext.current
     val store = RexApp.instance.sshKeys
-    var label by remember { mutableStateOf("") }
+    var label by remember(initialLabel) { mutableStateOf(initialLabel) }
     var pem by remember { mutableStateOf("") }
     var passphrase by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
@@ -331,8 +808,8 @@ private fun ImportSshKeyDialog(
                 ) { Text("Pick Private Key File") }
                 OutlinedTextField(
                     value = label,
-                    onValueChange = { label = it },
-                    label = { Text("Label (optional)") },
+                    onValueChange = { label = it.take(48) },
+                    label = { Text("Key name (optional)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )

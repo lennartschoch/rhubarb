@@ -139,6 +139,7 @@ fun HomeScreen(onOpen: (String, String) -> Unit, onSettings: () -> Unit, onAddSe
     var menuFor by remember { mutableStateOf<String?>(null) }
     var confirm by remember { mutableStateOf<Confirm?>(null) }
     var reviewHostKey by remember { mutableStateOf<dev.jwise.rhubarb.ssh.SshHostKeyChallenge?>(null) }
+    var pickCurrentServerKey by remember { mutableStateOf(false) }
     fun act(what: String, op: suspend (dev.jwise.rhubarb.rex.RexHub) -> Unit) {
         val h = hub ?: return
         menuFor = null
@@ -320,9 +321,12 @@ fun HomeScreen(onOpen: (String, String) -> Unit, onSettings: () -> Unit, onAddSe
                                     }
                                 } else if (failed.fatal) {
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                        if (dev.jwise.rhubarb.ssh.SshEndpoint.isSsh(app.serverUrl)) {
+                                            TextButton(onClick = { pickCurrentServerKey = true }) { Text("SSH key") }
+                                        }
                                         TextButton(onClick = onSettings) { Text("Settings") }
                                         Spacer(Modifier.width(8.dp))
-                                        Button(onClick = { hub?.control?.stop(); hub?.control?.start() }) { Text("Retry") }
+                                        Button(onClick = { app.reconnectCurrentServer() }) { Text("Retry") }
                                     }
                                 } else {
                                     val hint = if (dev.jwise.rhubarb.ssh.SshEndpoint.isSsh(app.serverUrl)) {
@@ -715,6 +719,24 @@ fun HomeScreen(onOpen: (String, String) -> Unit, onSettings: () -> Unit, onAddSe
     }
 
     if (showHosts) HostSheet(onDismiss = { showHosts = false }, onAddServer = onAddServer)
+
+    if (pickCurrentServerKey) {
+        val curUrl = app.serverUrl
+        if (curUrl != null && dev.jwise.rhubarb.ssh.SshEndpoint.isSsh(curUrl)) {
+            SshKeySheet(
+                onDismiss = { pickCurrentServerKey = false },
+                forServerUrl = curUrl,
+                forServerLabel = title,
+                selectedKeyId = app.sshKeys.assignedKeyId(curUrl),
+                onSelectKey = { keyId ->
+                    app.attachSshKeyToServer(curUrl, keyId)
+                    pickCurrentServerKey = false
+                },
+            )
+        } else {
+            pickCurrentServerKey = false
+        }
+    }
 
     if (searching) {
         val q = query.trim().lowercase()

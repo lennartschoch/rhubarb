@@ -43,9 +43,9 @@ class SshAuthException(message: String, cause: Throwable? = null) : SshTransport
 
 class SshCommandException(message: String, cause: Throwable? = null) : SshTransportException(message, cause)
 
-/** Supplies identity + pinned host-key lookup for [SshTunnel] (testable on plain JVM without Android Keystore). */
+/** Supplies per-endpoint identity + pinned host-key lookup for [SshTunnel] (testable on plain JVM without Android Keystore). */
 interface SshAuthProvider {
-    fun configureIdentities(jsch: JSch)
+    fun configureIdentities(endpoint: SshEndpoint, jsch: JSch)
     fun pinnedFingerprint(hostKeyId: String): String?
 }
 
@@ -59,13 +59,18 @@ interface SshAuthProvider {
  */
 class SshTunnel(
     val endpoint: SshEndpoint,
-    private val auth: SshAuthProvider,
+    auth: SshAuthProvider,
     private val connectTimeoutMs: Int = 15_000,
 ) {
+    @Volatile private var auth: SshAuthProvider = auth
     private val sessionLock = Any()
     @Volatile private var session: Session? = null
     @Volatile private var closed = false
     @Volatile private var lastTransportError: SshTransportException? = null
+
+    internal fun setAuthProvider(newAuth: SshAuthProvider) {
+        auth = newAuth
+    }
 
     /** Command executed on every channel; matches `rex-ssh-gate` (`*"__internal dial-stdio"*`) and vanilla hosts. */
     private val dialCommand =
@@ -164,8 +169,9 @@ class SshTunnel(
 
             SshCrypto.ensureJschConfigured()
             val jsch = JSch()
+            val currentAuth = auth
             try {
-                auth.configureIdentities(jsch)
+                currentAuth.configureIdentities(endpoint, jsch)
             } catch (e: SshAuthException) {
                 lastTransportError = e
                 throw e
@@ -177,7 +183,7 @@ class SshTunnel(
                     val hk = HostKey(host, key)
                     val fp = SshCrypto.sha256Fingerprint(key)
                     val alg = hk.type ?: "unknown"
-                    val pinned = auth.pinnedFingerprint(endpoint.hostKeyId)
+                    val pinned = currentAuth.pinnedFingerprint(endpoint.hostKeyId)
                     return when {
                         pinned == null -> {
                             hostKeyChallenge = SshHostKeyChallenge(
@@ -393,18 +399,44 @@ object SshTunnelPool {
     fun getOrCreate(baseUrl: String, auth: SshAuthProvider): SshTunnel {
         val ep = SshEndpoint.parse(baseUrl)
             ?: throw IllegalArgumentException("Invalid SSH URL: $baseUrl")
-        val key = ep.canonicalUrl.lowercase()
+        val key = ep.serverKey
         return tunnels.computeIfAbsent(key) { SshTunnel(ep, auth) }
+    }
+
+    /** Create a standalone tunnel outside the shared pool (e.g. to test a candidate server/key pair). */
+    fun createIsolated(baseUrl: String, auth: SshAuthProvider): SshTunnel {
+        val ep = SshEndpoint.parse(baseUrl)
+            ?: throw IllegalArgumentException("Invalid SSH URL: $baseUrl")
+        return SshTunnel(ep, auth)
+    }
+
+    /**
+     * Promote a warm authenticated tunnel into the pool, replacing and closing any previous tunnel
+     * for the same endpoint and switching it to [liveAuth] for future reconnects.
+     */
+    fun adopt(tunnel: SshTunnel, liveAuth: SshAuthProvider) {
+        tunnel.setAuthProvider(liveAuth)
+        val prev = tunnels.put(tunnel.endpoint.serverKey, tunnel)
+        if (prev != null && prev !== tunnel) {
+            prev.close()
+        }
     }
 
     fun getIfPresent(baseUrl: String): SshTunnel? {
         val ep = SshEndpoint.parse(baseUrl) ?: return null
-        return tunnels[ep.canonicalUrl.lowercase()]
+        return tunnels[ep.serverKey]
     }
 
     fun close(baseUrl: String) {
         val ep = SshEndpoint.parse(baseUrl) ?: return
-        tunnels.remove(ep.canonicalUrl.lowercase())?.close()
+        tunnels.remove(ep.serverKey)?.close()
+    }
+
+    fun closeMatching(predicate: (SshEndpoint) -> Boolean) {
+        val toClose = tunnels.entries.filter { predicate(it.value.endpoint) }
+        for ((k, t) in toClose) {
+            if (tunnels.remove(k, t)) t.close()
+        }
     }
 
     fun closeAll() {

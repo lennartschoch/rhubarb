@@ -105,7 +105,7 @@ class SshTransportTest {
         val tunnel = SshTunnel(
             SshEndpoint("agent", "example.com", 22),
             object : SshAuthProvider {
-                override fun configureIdentities(jsch: JSch) {}
+                override fun configureIdentities(endpoint: SshEndpoint, jsch: JSch) {}
                 override fun pinnedFingerprint(hostKeyId: String): String? = null
             },
         )
@@ -150,7 +150,7 @@ class SshTransportTest {
         val tunnel = SshTunnel(
             ep,
             object : SshAuthProvider {
-                override fun configureIdentities(jsch: JSch) {
+                override fun configureIdentities(endpoint: SshEndpoint, jsch: JSch) {
                     jsch.addIdentity("probe", gen.privateKeyPem.toByteArray(), null, null)
                 }
                 override fun pinnedFingerprint(hostKeyId: String): String? = null
@@ -189,7 +189,7 @@ class SshTransportTest {
         val tunnel = SshTunnel(
             ep,
             object : SshAuthProvider {
-                override fun configureIdentities(jsch: JSch) {
+                override fun configureIdentities(endpoint: SshEndpoint, jsch: JSch) {
                     jsch.addIdentity("e2e", pemBytes, null, null)
                 }
                 override fun pinnedFingerprint(hostKeyId: String): String = fp
@@ -251,7 +251,7 @@ class SshTransportTest {
         val tunnel = SshTunnel(
             SshEndpoint(user, host, port),
             object : SshAuthProvider {
-                override fun configureIdentities(jsch: JSch) {
+                override fun configureIdentities(endpoint: SshEndpoint, jsch: JSch) {
                     jsch.addIdentity("e2e", pemBytes, null, null)
                 }
                 override fun pinnedFingerprint(hostKeyId: String): String = fp
