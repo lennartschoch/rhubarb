@@ -6,7 +6,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.view.ViewConfiguration
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -17,7 +17,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -35,11 +34,13 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Job
@@ -200,16 +201,36 @@ fun TerminalCanvas(
     val cursorTextColorArgb = cursorTextColor?.toArgb()
 
     // Client-side smooth scroll state layered over snapshot overscan rows (zero-recomposition Draw reads).
+    val scrollFriction = remember { ViewConfiguration.getScrollFriction() }
+    val splineFling = remember(density.density, scrollFriction) { AndroidSplineFling(density.density, scrollFriction) }
+    val flingMomentum = remember { FlingMomentumAccumulator() }
     val localScrollState = remember { LocalScrollBufferState() }
     val visualOffsetPxState = remember { mutableFloatStateOf(0f) }
     val activeFlingJobRef = remember { arrayOf<Job?>(null) }
-    var scrollbarActive by remember { mutableStateOf(false) }
-    var scrollbarPulse by remember { mutableIntStateOf(0) }
-    val scrollbarAlpha by animateFloatAsState(
-        targetValue = if (scrollbarActive) 1f else 0f,
-        animationSpec = tween(durationMillis = if (scrollbarActive) 80 else 420),
-        label = "scrollbarAlpha",
-    )
+    val activeFlingVelocityRef = remember { FloatArray(1) }
+    // Animatable read exclusively inside Canvas draw phase -> zero recompositions during 120fps scrolling.
+    val scrollbarAlpha = remember { Animatable(0f) }
+    val scrollbarFadeJobRef = remember { arrayOf<Job?>(null) }
+
+    fun showScrollbarIfNeeded() {
+        scrollbarFadeJobRef[0]?.cancel()
+        scrollbarFadeJobRef[0] = null
+        if (scrollbarAlpha.targetValue < 1f) {
+            coroutineScope.launch {
+                scrollbarAlpha.animateTo(1f, tween(durationMillis = 80))
+            }
+        }
+    }
+
+    fun scheduleScrollbarHide() {
+        scrollbarFadeJobRef[0]?.cancel()
+        scrollbarFadeJobRef[0] = coroutineScope.launch {
+            delay(800)
+            if (activeFlingJobRef[0]?.isActive != true) {
+                scrollbarAlpha.animateTo(0f, tween(durationMillis = 420))
+            }
+        }
+    }
 
     // Reconcile snapshot overscan rebase synchronously BEFORE Canvas draws so viewport shifts never flicker.
     val lastReconciledRef = remember { arrayOf<TerminalSnapshot?>(null) }
@@ -235,17 +256,11 @@ fun TerminalCanvas(
         if (scrollToBottomTick > 0) {
             activeFlingJobRef[0]?.cancel()
             activeFlingJobRef[0] = null
+            activeFlingVelocityRef[0] = 0f
+            flingMomentum.clear()
             localScrollState.reset()
             visualOffsetPxState.floatValue = 0f
-        }
-    }
-
-    LaunchedEffect(scrollbarPulse) {
-        if (scrollbarPulse == 0) return@LaunchedEffect
-        scrollbarActive = true
-        delay(800)
-        if (activeFlingJobRef[0]?.isActive != true) {
-            scrollbarActive = false
+            scheduleScrollbarHide()
         }
     }
 
@@ -253,8 +268,14 @@ fun TerminalCanvas(
         onDispose {
             activeFlingJobRef[0]?.cancel()
             activeFlingJobRef[0] = null
+            activeFlingVelocityRef[0] = 0f
+            flingMomentum.clear()
+            scrollbarFadeJobRef[0]?.cancel()
+            scrollbarFadeJobRef[0] = null
         }
     }
+
+    val currentSplineFling = rememberUpdatedState(splineFling)
 
     val currentOnSelectionChanged = rememberUpdatedState(onSelectionChanged)
     val currentSnapshot = rememberUpdatedState(snapshot)
@@ -343,7 +364,7 @@ fun TerminalCanvas(
         selectionViewportBaseline = if (hasSelection) currentSnapshot.value.viewportScrollY else null
     }
 
-    LaunchedEffect(snapshot) {
+    LaunchedEffect(snapshot.viewportScrollY) {
         remapSelectionForViewportScroll(
             snapshot = snapshot,
             selection = currentSelectionState.value,
@@ -426,17 +447,23 @@ fun TerminalCanvas(
                             }
                         }
 
-                        // Touching down while a fling is running stops it immediately (without opening keyboard).
+                        // Touching down while a fling is running halts scrolling under the finger and
+                        // snapshots residual velocity so a quick consecutive flick in the same direction
+                        // smoothly builds momentum without snapping sub-pixel scroll offset.
                         val caughtFling = activeFlingJobRef[0]?.isActive == true
+                        val caughtVelocity = if (caughtFling) activeFlingVelocityRef[0] else 0f
                         activeFlingJobRef[0]?.cancel()
                         activeFlingJobRef[0] = null
+                        activeFlingVelocityRef[0] = 0f
                         if (caughtFling) {
+                            flingMomentum.onTouchDown(caughtVelocity, down.uptimeMillis)
                             currentOnCancelRemoteWheel.value()
-                            settleLocalScroll()
+                        } else {
+                            flingMomentum.clear()
                         }
 
                         val velocityTracker = VelocityTracker()
-                        velocityTracker.addPosition(down.uptimeMillis, down.position)
+                        velocityTracker.addPointerInputChange(down)
 
                         var remoteDragRemainder = 0f
                         var startPinchDistance: Float? = null
@@ -487,7 +514,7 @@ fun TerminalCanvas(
                                 s.overscanBelow,
                                 ch,
                             )
-                            if (s.maxScrollY > 0) scrollbarPulse++
+                            if (s.maxScrollY > 0) showScrollbarIfNeeded()
                             if (step.commitRows != 0) {
                                 currentOnLocalScroll.value?.invoke(step.commitRows)
                                     ?: currentOnScroll.value(step.commitRows, snapPos.x, snapPos.y)
@@ -558,83 +585,123 @@ fun TerminalCanvas(
                                     autoScrollingSelection = false
                                     val releasedDragMode = dragMode
                                     dragMode = DragMode.None
+                                    val upChange = event.changes.firstOrNull { it.id == lastSinglePointerId }
+                                        ?: event.changes.firstOrNull()
+                                    if (upChange != null) {
+                                        velocityTracker.addPointerInputChange(upChange)
+                                    }
                                     if (releasedDragMode == DragMode.AppMouseDrag) {
+                                        flingMomentum.clear()
                                         val s = currentSnapshot.value
                                         val releasePos = toSnapshotSpace(lastPointerPos, s)
                                         currentOnAppSelectionDrag.value(TerminalMouseAction.Release, releasePos.x, releasePos.y)
                                         break
                                     }
                                     if (releasedDragMode == DragMode.VerticalScroll) {
-                                        val rawVy = velocityTracker.calculateVelocity().y
-                                        val clampedVy = rawVy.coerceIn(-currentMaxFlingVelocityPx.value, currentMaxFlingVelocityPx.value)
-                                        if (abs(clampedVy) > currentMinFlingVelocityPx.value) {
+                                        val maxVel = currentMaxFlingVelocityPx.value
+                                        val rawVy = velocityTracker.calculateVelocity(Velocity(maxVel, maxVel)).y
+                                        val launchVy = flingMomentum.resolveLaunchVelocity(
+                                            releaseVelocityPxPerSec = rawVy,
+                                            nowMs = upChange?.uptimeMillis ?: lastEventUptime,
+                                            minFlingVelocityPxPerSec = currentMinFlingVelocityPx.value,
+                                            maxSingleFlingVelocityPxPerSec = maxVel,
+                                        )
+                                        val fling = if (launchVy != 0f) {
+                                            currentSplineFling.value.createFling(launchVy)
+                                        } else {
+                                            null
+                                        }
+                                        if (fling != null && !fling.isFinishedImmediately) {
                                             val s = currentSnapshot.value
                                             val releaseSnapPos = toSnapshotSpace(lastPointerPos, s)
-                                            var flingVel = clampedVy
                                             var flingRemoteRem = remoteDragRemainder
+                                            activeFlingVelocityRef[0] = launchVy
                                             activeFlingJobRef[0] = coroutineScope.launch {
                                                 try {
-                                                    var prevNs = withFrameNanos { it }
-                                                    while (isActive && abs(flingVel) >= FlingPhysics.STOP_VELOCITY_PX_PER_SEC) {
+                                                    var startNs = System.nanoTime()
+                                                    var firstFrame = true
+                                                    var prevPosPx = 0f
+                                                    while (isActive) {
                                                         val nowNs = withFrameNanos { it }
-                                                        val dtSec = ((nowNs - prevNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
-                                                        prevNs = nowNs
-                                                        val (stepCanvasPx, nextVel) = FlingPhysics.step(flingVel, dtSec)
-                                                        flingVel = nextVel
-                                                        val snap = currentSnapshot.value
-                                                        val stepSnapPx = stepCanvasPx / snapshotScale(snap)
-                                                        if (isRemoteMode(snap)) {
-                                                            val ch = currentCellHeight.value
-                                                            flingRemoteRem += (stepSnapPx * REMOTE_SCROLL_GAIN) / ch
-                                                            if (abs(flingRemoteRem) >= 1f) {
-                                                                val lines = flingRemoteRem.toInt()
-                                                                flingRemoteRem -= lines
-                                                                if (lines != 0) {
-                                                                    val col = floor(releaseSnapPos.x / currentCellWidth.value)
-                                                                        .toInt().coerceIn(0, max(snap.cols - 1, 0))
-                                                                    val row = floor(releaseSnapPos.y / ch)
-                                                                        .toInt().coerceIn(0, max(snap.rows - 1, 0))
-                                                                    currentOnRemoteWheel.value?.invoke(-lines, col, row)
-                                                                        ?: currentOnScroll.value(-lines, releaseSnapPos.x, releaseSnapPos.y)
-                                                                }
+                                                        if (firstFrame) {
+                                                            firstFrame = false
+                                                            if (nowNs < startNs) {
+                                                                startNs = nowNs
+                                                            } else if (nowNs - startNs > 20_000_000L) {
+                                                                startNs = nowNs - 16_666_667L
                                                             }
-                                                        } else {
-                                                            val ch = currentCellHeight.value
-                                                            val step = localScrollState.applyDragPx(
-                                                                deltaSnapY = stepSnapPx,
-                                                                overscanAbove = snap.overscanAbove,
-                                                                overscanBelow = snap.overscanBelow,
-                                                                viewportScrollY = snap.viewportScrollY,
-                                                                maxScrollY = snap.maxScrollY,
-                                                                cellHeight = ch,
-                                                            )
-                                                            visualOffsetPxState.floatValue = localScrollState.renderOffsetPx(
-                                                                snap.overscanAbove,
-                                                                snap.overscanBelow,
-                                                                ch,
-                                                            )
-                                                            if (snap.maxScrollY > 0) scrollbarPulse++
-                                                            if (step.commitRows != 0) {
-                                                                currentOnLocalScroll.value?.invoke(step.commitRows)
-                                                                    ?: currentOnScroll.value(step.commitRows, releaseSnapPos.x, releaseSnapPos.y)
-                                                            }
-                                                            if (step.hitBoundary) break
                                                         }
+                                                        val elapsedSec = ((nowNs - startNs) / 1_000_000_000f).coerceAtLeast(0f)
+                                                        val posPx = fling.positionAt(elapsedSec)
+                                                        val stepCanvasPx = posPx - prevPosPx
+                                                        prevPosPx = posPx
+                                                        activeFlingVelocityRef[0] = fling.velocityAt(elapsedSec)
+
+                                                        if (stepCanvasPx != 0f) {
+                                                            val snap = currentSnapshot.value
+                                                            val stepSnapPx = stepCanvasPx / snapshotScale(snap)
+                                                            if (isRemoteMode(snap)) {
+                                                                val ch = currentCellHeight.value
+                                                                flingRemoteRem += (stepSnapPx * REMOTE_SCROLL_GAIN) / ch
+                                                                if (abs(flingRemoteRem) >= 1f) {
+                                                                    val lines = flingRemoteRem.toInt()
+                                                                    flingRemoteRem -= lines
+                                                                    if (lines != 0) {
+                                                                        val col = floor(releaseSnapPos.x / currentCellWidth.value)
+                                                                            .toInt().coerceIn(0, max(snap.cols - 1, 0))
+                                                                        val row = floor(releaseSnapPos.y / ch)
+                                                                            .toInt().coerceIn(0, max(snap.rows - 1, 0))
+                                                                        currentOnRemoteWheel.value?.invoke(-lines, col, row)
+                                                                            ?: currentOnScroll.value(-lines, releaseSnapPos.x, releaseSnapPos.y)
+                                                                    }
+                                                                }
+                                                            } else {
+                                                                val ch = currentCellHeight.value
+                                                                val step = localScrollState.applyDragPx(
+                                                                    deltaSnapY = stepSnapPx,
+                                                                    overscanAbove = snap.overscanAbove,
+                                                                    overscanBelow = snap.overscanBelow,
+                                                                    viewportScrollY = snap.viewportScrollY,
+                                                                    maxScrollY = snap.maxScrollY,
+                                                                    cellHeight = ch,
+                                                                )
+                                                                visualOffsetPxState.floatValue = localScrollState.renderOffsetPx(
+                                                                    snap.overscanAbove,
+                                                                    snap.overscanBelow,
+                                                                    ch,
+                                                                )
+                                                                if (snap.maxScrollY > 0) showScrollbarIfNeeded()
+                                                                if (step.commitRows != 0) {
+                                                                    currentOnLocalScroll.value?.invoke(step.commitRows)
+                                                                        ?: currentOnScroll.value(step.commitRows, releaseSnapPos.x, releaseSnapPos.y)
+                                                                }
+                                                                if (step.hitBoundary) break
+                                                            }
+                                                        }
+                                                        if (fling.isFinished(elapsedSec)) break
                                                     }
                                                     if (isActive) {
+                                                        activeFlingVelocityRef[0] = 0f
                                                         settleLocalScroll()
-                                                        scrollbarPulse++
+                                                        scheduleScrollbarHide()
                                                     }
                                                 } finally {
                                                     if (activeFlingJobRef[0] === coroutineContext[Job]) {
                                                         activeFlingJobRef[0] = null
+                                                        activeFlingVelocityRef[0] = 0f
                                                     }
                                                 }
                                             }
                                         } else {
                                             settleLocalScroll()
+                                            scheduleScrollbarHide()
                                         }
                                         break
+                                    }
+                                    flingMomentum.clear()
+                                    if (caughtFling) {
+                                        settleLocalScroll()
+                                        scheduleScrollbarHide()
                                     }
                                     if (releasedDragMode != DragMode.None) {
                                         break
@@ -681,6 +748,7 @@ fun TerminalCanvas(
 
                                 if (pressed.size >= 2) {
                                     didPinch = true
+                                    flingMomentum.clear()
                                     val first = pressed[0].position
                                     val second = pressed[1].position
                                     val distance = hypot(
@@ -713,7 +781,7 @@ fun TerminalCanvas(
                                     lastSinglePointerId = it.id
                                 }
                                 lastPointerPos = change.position
-                                velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                velocityTracker.addPointerInputChange(change)
 
                                 val s = currentSnapshot.value
                                 val changePos = toSnapshotSpace(change.position, s)
@@ -756,6 +824,8 @@ fun TerminalCanvas(
                                 }
 
                                 if (dragMode == DragMode.VerticalScroll) {
+                                    val dragCanvasY = change.position.y - change.previousPosition.y
+                                    flingMomentum.onDragDelta(dragCanvasY, currentTouchSlopPx.value)
                                     val dragY = changePos.y - changePrevPos.y
                                     if (dragY != 0f) {
                                         applyVerticalDelta(dragY, changePos)
@@ -777,10 +847,12 @@ fun TerminalCanvas(
                                         selectionCleared = true
                                     }
                                     if (currentCanHorizontalPan.value && totalDx > totalDy * 1.15f) {
+                                        flingMomentum.clear()
                                         dragMode = DragMode.HorizontalPan
                                     } else {
                                         dragMode = DragMode.VerticalScroll
                                         didScroll = true
+                                        flingMomentum.onDragDelta(change.position.y - down.position.y, currentTouchSlopPx.value)
                                         val initialDragY = changePos.y - downPos.y
                                         if (initialDragY != 0f) {
                                             applyVerticalDelta(initialDragY, changePos)
@@ -1145,7 +1217,8 @@ fun TerminalCanvas(
         }
 
         // Subtle, 120fps scrollbar thumb while actively scrolling through local scrollback history.
-        if (!snapshot.remoteScroll && snapshot.maxScrollY > 0 && scrollbarAlpha > 0.01f && size.height > 0f) {
+        val sbAlpha = scrollbarAlpha.value
+        if (!snapshot.remoteScroll && snapshot.maxScrollY > 0 && sbAlpha > 0.01f && size.height > 0f) {
             val totalLines = (snapshot.maxScrollY + rows).toFloat()
             val trackPad = 6.dp.toPx()
             val trackH = (size.height - trackPad * 2f).coerceAtLeast(1f)
@@ -1157,7 +1230,7 @@ fun TerminalCanvas(
             val thumbX = size.width - thumbW - 3.dp.toPx()
             val thumbY = trackPad + progress * (trackH - thumbH)
             drawRoundRect(
-                color = Color(snapshot.defaultFgArgb).copy(alpha = 0.36f * scrollbarAlpha),
+                color = Color(snapshot.defaultFgArgb).copy(alpha = 0.36f * sbAlpha),
                 topLeft = Offset(thumbX, thumbY),
                 size = Size(thumbW, thumbH),
                 cornerRadius = CornerRadius(thumbW / 2f, thumbW / 2f),

@@ -66,6 +66,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
@@ -761,9 +763,11 @@ fun TerminalScreen(
                     UploadPill(p, Modifier.align(Alignment.BottomStart).padding(12.dp),
                         onCancel = { uploadJob?.cancel(); upload = null })
                 }
-                val snap by ghostty.snapshot.collectAsState()
+                val scrolledBack by remember(ghostty) {
+                    ghostty.snapshot.map { it?.viewportAtBottom == false }.distinctUntilChanged()
+                }.collectAsState(initial = false)
                 androidx.compose.animation.AnimatedVisibility(
-                    visible = useGhostty && snap?.viewportAtBottom == false && !showChat,
+                    visible = useGhostty && scrolledBack && !showChat,
                     enter = androidx.compose.animation.scaleIn(MaterialTheme.motionScheme.fastSpatialSpec()) + androidx.compose.animation.fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()),
                     exit = androidx.compose.animation.scaleOut(MaterialTheme.motionScheme.fastSpatialSpec()) + androidx.compose.animation.fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
                     modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),

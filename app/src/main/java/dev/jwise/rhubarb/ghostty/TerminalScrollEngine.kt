@@ -2,8 +2,10 @@ package dev.jwise.rhubarb.ghostty
 
 import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlin.math.sign
 
 /**
  * Pure-Kotlin smooth scrolling primitives for the Ghostty terminal canvas:
@@ -11,7 +13,10 @@ import kotlin.math.roundToInt
  *    overscan rows, with seamless background viewport refills and zero visual jump on rebase.
  * 2. [RemoteWheelCoalescer] — merges bursty remote wheel events for alt-screen / mouse-reporting
  *    TUIs so slow SSH links never accumulate multi-second RPC queues.
- * 3. [FlingPhysics] — frame-rate-independent analytic exponential decay for kinetic flings.
+ * 3. [AndroidSplineFling] — exact AOSP `OverScroller` / Compose `SplineBasedFloatDecayAnimationSpec`
+ *    physics curve (super-linear distance D ~ |v|^1.736 and cubic Bézier deceleration spline).
+ * 4. [FlingMomentumAccumulator] — carries residual fling velocity across quick consecutive
+ *    same-direction flicks so repeated swipes accelerate smoothly through long histories.
  */
 internal data class LocalScrollStep(
     /** Rows to commit asynchronously to Ghostty's scrollback viewport (`0` if staying within cache). */
@@ -135,7 +140,9 @@ internal class LocalScrollBufferState {
         if (uncommittedRows == 0) return LocalScrollStep(0, hitBoundary)
 
         val relevantOverscan = if (uncommittedRows < 0) overscanAbove else overscanBelow
-        val refillThreshold = max(1, relevantOverscan / 2)
+        // Trigger background viewport refill after 1/4 of overscan (e.g. 16 of 64 rows), leaving
+        // 3/4 of pre-rendered runway so even accumulated 48,000 px/s flings never hit the edge.
+        val refillThreshold = max(1, relevantOverscan / 4)
         val moreBeyondCache = if (uncommittedRows < 0) {
             viewportScrollY > overscanAbove
         } else {
@@ -200,7 +207,7 @@ internal data class WheelBatch(
  * one batched RPC. Reversing scroll direction immediately cancels stale opposite-direction backlog.
  */
 class RemoteWheelCoalescer(
-    private val maxLinesPerBatch: Int = 24,
+    private val maxLinesPerBatch: Int = 48,
 ) {
     private val lock = Any()
     private var pendingLines: Int = 0
@@ -252,20 +259,204 @@ class RemoteWheelCoalescer(
     }
 }
 
-/** Frame-rate-independent analytic exponential decay for touch fling animations. */
-internal object FlingPhysics {
-    /** Deceleration rate in s^-1 (~3.4 gives crisp Android-like coasting of ~0.7–1.1s). */
-    const val FRICTION: Float = 3.4f
+/**
+ * Immutable trajectory of one Android spline fling (`OverScroller` / `SplineBasedFloatDecayAnimationSpec`).
+ *
+ * All distances and velocities are in canvas pixels (`> 0` = finger flicked downward, revealing older
+ * scrollback above; `< 0` = finger flicked upward, scrolling toward newer output).
+ */
+internal data class SplineFlingState(
+    val initialVelocityPxPerSec: Float,
+    val totalDistancePx: Float,
+    val durationSec: Float,
+) {
+    val isFinishedImmediately: Boolean get() = durationSec <= 0f || totalDistancePx <= 0f
 
-    /** Stop animating once speed falls below this threshold (in canvas px/s). */
-    const val STOP_VELOCITY_PX_PER_SEC: Float = 45f
+    fun isFinished(elapsedSec: Float): Boolean = isFinishedImmediately || elapsedSec >= durationSec
 
-    /** Advance velocity over [dtSec] and return `(displacementPx, nextVelocityPxPerSec)`. */
-    fun step(velocityPxPerSec: Float, dtSec: Float, friction: Float = FRICTION): Pair<Float, Float> {
-        if (dtSec <= 0f || velocityPxPerSec == 0f) return 0f to velocityPxPerSec
-        val decay = exp((-friction * dtSec).toDouble()).toFloat()
-        val displacement = velocityPxPerSec * (1f - decay) / friction
-        val nextVelocity = velocityPxPerSec * decay
-        return displacement to nextVelocity
+    /** Signed cumulative canvas pixel displacement at [elapsedSec] since fling start. */
+    fun positionAt(elapsedSec: Float): Float {
+        if (isFinishedImmediately || elapsedSec <= 0f) return 0f
+        if (elapsedSec >= durationSec) return sign(initialVelocityPxPerSec) * totalDistancePx
+        val (distCoef, _) = AndroidSplineFling.sampleSpline(elapsedSec / durationSec)
+        return sign(initialVelocityPxPerSec) * totalDistancePx * distCoef
+    }
+
+    /** Signed instantaneous velocity in canvas px/s at [elapsedSec] since fling start. */
+    fun velocityAt(elapsedSec: Float): Float {
+        if (isFinishedImmediately || elapsedSec >= durationSec) return 0f
+        if (elapsedSec <= 0f) return initialVelocityPxPerSec
+        val (_, velCoef) = AndroidSplineFling.sampleSpline(elapsedSec / durationSec)
+        return sign(initialVelocityPxPerSec) * velCoef * totalDistancePx / durationSec
+    }
+}
+
+/**
+ * Pure-Kotlin implementation of Android's native `OverScroller` / Compose
+ * `SplineBasedFloatDecayAnimationSpec` (`FlingCalculator` + `AndroidFlingSpline`).
+ *
+ * Produces the exact super-linear distance curve (`D ~ |v|^1.736`) and cubic Bézier deceleration
+ * profile used by Android `ScrollView`, `RecyclerView`, and Compose `LazyColumn` for the same
+ * screen [density] and scroll [friction] (`ViewConfiguration.getScrollFriction() == 0.015f`).
+ */
+internal class AndroidSplineFling(
+    private val density: Float,
+    private val friction: Float = DEFAULT_SCROLL_FRICTION,
+) {
+    private val physicalCoeff: Float = computeDeceleration(density)
+
+    fun createFling(initialVelocityPxPerSec: Float): SplineFlingState {
+        val absVel = abs(initialVelocityPxPerSec)
+        if (absVel < 1f || density <= 0f || friction <= 0f) {
+            return SplineFlingState(0f, 0f, 0f)
+        }
+        val l = ln(INFLECTION * absVel.toDouble() / (friction * physicalCoeff).toDouble())
+        val decelMinusOne = DECELERATION_RATE.toDouble() - 1.0
+        val distance = (friction * physicalCoeff * exp((DECELERATION_RATE / decelMinusOne) * l)).toFloat()
+        val durationSec = exp(l / decelMinusOne).toFloat()
+        if (!distance.isFinite() || !durationSec.isFinite() || distance <= 0f || durationSec <= 0f) {
+            return SplineFlingState(0f, 0f, 0f)
+        }
+        return SplineFlingState(
+            initialVelocityPxPerSec = initialVelocityPxPerSec,
+            totalDistancePx = distance,
+            durationSec = durationSec,
+        )
+    }
+
+    internal companion object {
+        const val DEFAULT_SCROLL_FRICTION: Float = 0.015f
+        private const val NB_SAMPLES: Int = 100
+        private const val INFLECTION: Float = 0.35f
+        private const val START_TENSION: Float = 0.5f
+        private const val END_TENSION: Float = 1.0f
+        private const val P1: Float = START_TENSION * INFLECTION
+        private const val P2: Float = 1.0f - END_TENSION * (1.0f - INFLECTION)
+        private const val GRAVITY_INCHES_PER_SEC2: Float = 386.0878f
+        private const val MDPI_DPI: Float = 160f
+        private const val VISCOUS_FLUID_SCALE: Float = 0.84f
+        val DECELERATION_RATE: Float = (ln(0.78) / ln(0.9)).toFloat()
+
+        private val splinePositions = FloatArray(NB_SAMPLES + 1).also { positions ->
+            var xMin = 0f
+            for (i in 0 until NB_SAMPLES) {
+                val alpha = i.toFloat() / NB_SAMPLES
+                var xMax = 1f
+                var x: Float
+                var coef: Float
+                while (true) {
+                    x = xMin + (xMax - xMin) / 2f
+                    coef = 3f * x * (1f - x)
+                    val tx = coef * ((1f - x) * P1 + x * P2) + x * x * x
+                    if (abs(tx - alpha) < 1e-5f) break
+                    if (tx > alpha) xMax = x else xMin = x
+                }
+                positions[i] = coef * ((1f - x) * START_TENSION + x) + x * x * x
+            }
+            positions[0] = 0f
+            positions[NB_SAMPLES] = 1f
+        }
+
+        private fun computeDeceleration(density: Float): Float =
+            GRAVITY_INCHES_PER_SEC2 * MDPI_DPI * VISCOUS_FLUID_SCALE * density
+
+        /** Returns `(distanceCoefficient, velocityCoefficient)` for normalized spline time `t in 0..1`. */
+        fun sampleSpline(t: Float): Pair<Float, Float> {
+            val clamped = t.coerceIn(0f, 1f)
+            val index = (NB_SAMPLES * clamped).toInt()
+            if (index >= NB_SAMPLES) return 1f to 0f
+            val tInf = index.toFloat() / NB_SAMPLES
+            val tSup = (index + 1).toFloat() / NB_SAMPLES
+            val dInf = splinePositions[index]
+            val dSup = splinePositions[index + 1]
+            val velCoef = (dSup - dInf) / (tSup - tInf)
+            val distCoef = dInf + (clamped - tInf) * velCoef
+            return distCoef to velCoef
+        }
+    }
+}
+
+/**
+ * Carries residual fling velocity across rapid consecutive flicks in the same direction.
+ *
+ * - Single flick: exact native Android velocity (`<= maxSingleFlingVelocityPxPerSec`).
+ * - Repeated quick flicks in the same direction (catching an active fling and flicking again
+ *   within [maxCarryHoldMs]): adds `carriedVelocity * carryFactor`, capped at
+ *   `maxSingleFlingVelocityPxPerSec * maxVelocityMultiplier`, so scroll speed ramps smoothly.
+ * - Tapping to stop, pausing longer than [maxCarryHoldMs], or reversing direction clears momentum.
+ */
+internal class FlingMomentumAccumulator(
+    private val carryFactor: Float = DEFAULT_CARRY_FACTOR,
+    private val maxCarryHoldMs: Long = DEFAULT_MAX_CARRY_HOLD_MS,
+    private val maxVelocityMultiplier: Float = DEFAULT_MAX_VELOCITY_MULTIPLIER,
+) {
+    var carriedVelocityPxPerSec: Float = 0f
+        private set
+    private var caughtAtMs: Long = 0L
+    private var oppositeDragPx: Float = 0f
+
+    fun onTouchDown(activeFlingVelocityPxPerSec: Float, nowMs: Long) {
+        if (abs(activeFlingVelocityPxPerSec) >= 1f) {
+            carriedVelocityPxPerSec = activeFlingVelocityPxPerSec
+            caughtAtMs = nowMs
+            oppositeDragPx = 0f
+        } else {
+            clear()
+        }
+    }
+
+    /** Discard carried momentum immediately if the user drags back in the opposite direction. */
+    fun onDragDelta(deltaCanvasY: Float, cancelSlopPx: Float) {
+        val carried = carriedVelocityPxPerSec
+        if (carried == 0f || deltaCanvasY == 0f) return
+        if (sign(deltaCanvasY) != sign(carried)) {
+            oppositeDragPx += abs(deltaCanvasY)
+            if (oppositeDragPx > cancelSlopPx) {
+                clear()
+            }
+        } else {
+            oppositeDragPx = 0f
+        }
+    }
+
+    /**
+     * Resolve the final fling launch velocity on finger release, combining [releaseVelocityPxPerSec]
+     * with any eligible carried velocity and clearing the carried slot.
+     */
+    fun resolveLaunchVelocity(
+        releaseVelocityPxPerSec: Float,
+        nowMs: Long,
+        minFlingVelocityPxPerSec: Float,
+        maxSingleFlingVelocityPxPerSec: Float,
+    ): Float {
+        val carried = carriedVelocityPxPerSec
+        val elapsedMs = nowMs - caughtAtMs
+        clear()
+
+        val clampedRelease = releaseVelocityPxPerSec.coerceIn(
+            -maxSingleFlingVelocityPxPerSec,
+            maxSingleFlingVelocityPxPerSec,
+        )
+        if (abs(clampedRelease) < minFlingVelocityPxPerSec) return 0f
+
+        val sameDirection = carried != 0f && sign(clampedRelease) == sign(carried)
+        val withinWindow = elapsedMs in 0L..maxCarryHoldMs
+        if (!sameDirection || !withinWindow) return clampedRelease
+
+        val boosted = clampedRelease + carried * carryFactor
+        val maxAccumulated = maxSingleFlingVelocityPxPerSec * maxVelocityMultiplier
+        return boosted.coerceIn(-maxAccumulated, maxAccumulated)
+    }
+
+    fun clear() {
+        carriedVelocityPxPerSec = 0f
+        caughtAtMs = 0L
+        oppositeDragPx = 0f
+    }
+
+    companion object {
+        const val DEFAULT_CARRY_FACTOR: Float = 0.85f
+        const val DEFAULT_MAX_CARRY_HOLD_MS: Long = 450L
+        const val DEFAULT_MAX_VELOCITY_MULTIPLIER: Float = 2.5f
     }
 }

@@ -43,7 +43,7 @@ const verbose_snapshot_perf_logs = false;
 //  19  max_scroll_y (screen.y of the active top row; viewport_scroll_y ranges in 0..max_scroll_y)
 const SNAPSHOT_HEADER_I32_COUNT = 20;
 const SNAPSHOT_CELL_SIZE_BYTES = 11;
-const OVERSCAN_ROWS: u16 = 32;
+const OVERSCAN_ROWS: u16 = 64;
 // Flag bit set on a cell whose codepoint has additional grapheme codepoints
 // in the extras section.
 const CELL_FLAG_HAS_GRAPHEME: u8 = 1 << 6;

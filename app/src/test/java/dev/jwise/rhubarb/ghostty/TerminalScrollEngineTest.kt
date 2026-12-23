@@ -8,6 +8,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.abs
+import kotlin.math.pow
 
 class TerminalScrollEngineTest {
 
@@ -16,52 +18,52 @@ class TerminalScrollEngineTest {
         val state = LocalScrollBufferState()
         val cellH = 40f
 
-        // Initial snapshot at bottom of a 200-line scrollback, with 32 rows cached above viewport.
+        // Initial snapshot at bottom of a 500-line scrollback, with 64 rows cached above viewport.
         state.onSnapshot(
-            viewportScrollY = 200,
+            viewportScrollY = 500,
             viewportAtBottom = true,
-            overscanAbove = 32,
+            overscanAbove = 64,
             overscanBelow = 0,
-            maxScrollY = 200,
+            maxScrollY = 500,
             cellHeight = cellH,
             remoteScroll = false,
         )
         assertEquals(0f, state.offsetPx, 0.001f)
 
-        // Small sub-cell and multi-row drags (< 16 rows = half overscan) stay 100% client-side (0 commits).
-        val step1 = state.applyDragPx(deltaSnapY = 100f, overscanAbove = 32, overscanBelow = 0, viewportScrollY = 200, maxScrollY = 200, cellHeight = cellH)
+        // Small sub-cell and multi-row drags (< 16 rows = 1/4 of 64-row overscan) stay 100% client-side.
+        val step1 = state.applyDragPx(deltaSnapY = 100f, overscanAbove = 64, overscanBelow = 0, viewportScrollY = 500, maxScrollY = 500, cellHeight = cellH)
         assertEquals(0, step1.commitRows)
         assertFalse(step1.hitBoundary)
         assertEquals(-100f, state.offsetPx, 0.001f)
-        assertEquals(-100f, state.renderOffsetPx(32, 0, cellH), 0.001f)
+        assertEquals(-100f, state.renderOffsetPx(64, 0, cellH), 0.001f)
 
-        val step2 = state.applyDragPx(deltaSnapY = 500f, overscanAbove = 32, overscanBelow = 0, viewportScrollY = 200, maxScrollY = 200, cellHeight = cellH)
+        val step2 = state.applyDragPx(deltaSnapY = 500f, overscanAbove = 64, overscanBelow = 0, viewportScrollY = 500, maxScrollY = 500, cellHeight = cellH)
         assertEquals(0, step2.commitRows) // 600px = 15 rows (< 16 threshold)
         assertEquals(-600f, state.offsetPx, 0.001f)
 
-        // Crossing half-overscan (16 rows = 640px) triggers ONE async background refill while keeping smooth pixels.
-        val step3 = state.applyDragPx(deltaSnapY = 80f, overscanAbove = 32, overscanBelow = 0, viewportScrollY = 200, maxScrollY = 200, cellHeight = cellH)
+        // Crossing 1/4 overscan (16 rows = 640px) triggers ONE async background refill while keeping 48 rows of runway.
+        val step3 = state.applyDragPx(deltaSnapY = 80f, overscanAbove = 64, overscanBelow = 0, viewportScrollY = 500, maxScrollY = 500, cellHeight = cellH)
         assertEquals(-17, step3.commitRows) // 680px = 17 rows
         assertEquals(-17, state.pendingCommitRows)
-        val visualRowBefore = 200f + state.offsetPx / cellH // 183.0
+        val visualRowBefore = 500f + state.offsetPx / cellH // 483.0
 
         // Dragging further BEFORE the background snapshot lands does not double-commit.
-        val step4 = state.applyDragPx(deltaSnapY = 50f, overscanAbove = 32, overscanBelow = 0, viewportScrollY = 200, maxScrollY = 200, cellHeight = cellH)
+        val step4 = state.applyDragPx(deltaSnapY = 50f, overscanAbove = 64, overscanBelow = 0, viewportScrollY = 500, maxScrollY = 500, cellHeight = cellH)
         assertEquals(0, step4.commitRows)
-        val visualRowMid = 200f + state.offsetPx / cellH // 181.75
+        val visualRowMid = 500f + state.offsetPx / cellH // 481.75
 
-        // Background refill lands with viewportScrollY = 183 (delta = -17) and fresh ±32 overscan!
+        // Background refill lands with viewportScrollY = 483 (delta = -17) and fresh 64-row overscan!
         state.onSnapshot(
-            viewportScrollY = 183,
+            viewportScrollY = 483,
             viewportAtBottom = false,
-            overscanAbove = 32,
+            overscanAbove = 64,
             overscanBelow = 17,
-            maxScrollY = 200,
+            maxScrollY = 500,
             cellHeight = cellH,
             remoteScroll = false,
         )
         assertEquals(0, state.pendingCommitRows)
-        val visualRowAfter = 183f + state.offsetPx / cellH
+        val visualRowAfter = 483f + state.offsetPx / cellH
         assertEquals("Rebase must preserve exact sub-pixel visual row", visualRowMid, visualRowAfter, 0.001f)
         assertEquals(-50f, state.offsetPx, 0.001f)
         assertTrue(visualRowBefore > visualRowAfter)
@@ -70,11 +72,11 @@ class TerminalScrollEngineTest {
         val settleCommit = state.settle(cellH)
         assertEquals(-1, settleCommit)
         state.onSnapshot(
-            viewportScrollY = 182,
+            viewportScrollY = 482,
             viewportAtBottom = false,
-            overscanAbove = 32,
+            overscanAbove = 64,
             overscanBelow = 18,
-            maxScrollY = 200,
+            maxScrollY = 500,
             cellHeight = cellH,
             remoteScroll = false,
         )
@@ -133,15 +135,175 @@ class TerminalScrollEngineTest {
     }
 
     @Test
-    fun flingPhysicsDecaysSmoothlyAndFrameRateIndependently() {
-        // Two 8ms steps (125Hz) must match one 16ms step (62.5Hz) analytically!
-        val (dBig, vBig) = FlingPhysics.step(2000f, 0.016f)
-        val (dHalf1, vHalf1) = FlingPhysics.step(2000f, 0.008f)
-        val (dHalf2, vHalf2) = FlingPhysics.step(vHalf1, 0.008f)
+    fun androidSplineFlingMatchesNativeAndroidOverScrollerPhysicsAndSuperLinearCurve() {
+        // Side-by-side verification against native Android OverScroller / Compose SplineBasedDecay
+        // at density = 3.0 (typical 480dpi flagship) and ViewConfiguration.getScrollFriction() = 0.015f.
+        val physics = AndroidSplineFling(density = 3.0f, friction = 0.015f)
 
-        assertEquals(dBig, dHalf1 + dHalf2, 0.01f)
-        assertEquals(vBig, vHalf2, 0.01f)
-        assertTrue(dBig > 0f && vBig < 2000f)
+        val f2k = physics.createFling(2_000f)
+        val f6k = physics.createFling(6_000f)
+        val f12k = physics.createFling(12_000f)
+        val f24k = physics.createFling(24_000f)
+
+        // Exact alignment with native Android FlingCalculator distances & durations.
+        assertEquals(288f, f2k.totalDistancePx, 3f)
+        assertEquals(0.41f, f2k.durationSec, 0.02f)
+
+        assertEquals(1_942f, f6k.totalDistancePx, 10f)
+        assertEquals(0.92f, f6k.durationSec, 0.02f)
+
+        assertEquals(6_471f, f12k.totalDistancePx, 20f)
+        assertEquals(1.54f, f12k.durationSec, 0.02f)
+
+        assertEquals(21_559f, f24k.totalDistancePx, 50f)
+        assertEquals(2.57f, f24k.durationSec, 0.03f)
+
+        // Non-linear physics: doubling velocity scales distance by 2^(D/(D-1)) ~= 3.332x (NOT linear 2.0x).
+        val expectedDoubleRatio = 2.0.pow(
+            AndroidSplineFling.DECELERATION_RATE.toDouble() / (AndroidSplineFling.DECELERATION_RATE.toDouble() - 1.0),
+        ).toFloat()
+        assertEquals(expectedDoubleRatio, f12k.totalDistancePx / f6k.totalDistancePx, 0.01f)
+        assertEquals(expectedDoubleRatio, f24k.totalDistancePx / f12k.totalDistancePx, 0.01f)
+
+        // Cubic Bézier trajectory: starts at 0 with full release velocity, coasts smoothly, stops at 0.
+        assertEquals(0f, f12k.positionAt(0f), 0.01f)
+        assertEquals(12_000f, f12k.velocityAt(0f), 150f)
+        assertEquals(f12k.totalDistancePx, f12k.positionAt(f12k.durationSec), 0.01f)
+        assertEquals(0f, f12k.velocityAt(f12k.durationSec), 0.01f)
+        assertTrue(f12k.positionAt(f12k.durationSec * 0.25f) > f12k.totalDistancePx * 0.55f)
+        assertTrue(f12k.velocityAt(f12k.durationSec * 0.1f) > 10_000f)
+
+        // Sign symmetry for upward (-v) vs downward (+v) flings.
+        val fNeg = physics.createFling(-12_000f)
+        assertEquals(-f12k.positionAt(0.5f), fNeg.positionAt(0.5f), 0.01f)
+        assertEquals(-f12k.velocityAt(0.5f), fNeg.velocityAt(0.5f), 0.01f)
+    }
+
+    @Test
+    fun consecutiveSameDirectionFlicksAccumulateMomentumAndResetOnPauseOrReversal() {
+        val physics = AndroidSplineFling(density = 3.0f, friction = 0.015f)
+        val momentum = FlingMomentumAccumulator()
+        val minVel = 150f
+        val maxSingle = 24_000f
+
+        // 4 rapid flicks of identical finger force (8,000 px/s), catching each fling 220ms after release.
+        var nowMs = 1_000L
+        val distances = mutableListOf<Float>()
+        val launchVelocities = mutableListOf<Float>()
+        var activeVel = 0f
+        for (i in 0 until 4) {
+            momentum.onTouchDown(activeVel, nowMs)
+            nowMs += 110L // quick 110ms swipe
+            val launch = momentum.resolveLaunchVelocity(8_000f, nowMs, minVel, maxSingle)
+            val fling = physics.createFling(launch)
+            launchVelocities += launch
+            distances += fling.totalDistancePx
+            nowMs += 220L
+            activeVel = fling.velocityAt(0.22f)
+        }
+
+        // First flick matches single native Android flick; each consecutive flick accelerates smoothly.
+        assertEquals(8_000f, launchVelocities[0], 0.01f)
+        assertTrue(launchVelocities[1] > 12_000f)
+        assertTrue(launchVelocities[2] > 16_000f)
+        assertTrue(launchVelocities[3] > 19_000f)
+        assertTrue(distances[1] > distances[0] * 2.0f)
+        assertTrue(distances[2] > distances[1] * 1.5f)
+        assertTrue(distances[3] > distances[0] * 4.5f)
+
+        // Opposite-direction drag immediately discards carried momentum.
+        momentum.onTouchDown(18_000f, nowMs)
+        momentum.onDragDelta(-30f, cancelSlopPx = 24f)
+        assertEquals(0f, momentum.carriedVelocityPxPerSec, 0.01f)
+        val afterReverse = momentum.resolveLaunchVelocity(-8_000f, nowMs + 80L, minVel, maxSingle)
+        assertEquals(-8_000f, afterReverse, 0.01f)
+
+        // Holding finger longer than carry window expires momentum.
+        momentum.onTouchDown(18_000f, nowMs)
+        val afterHold = momentum.resolveLaunchVelocity(8_000f, nowMs + 600L, minVel, maxSingle)
+        assertEquals(8_000f, afterHold, 0.01f)
+
+        // Accumulated velocity stays safely capped at maxSingle * 2.5x.
+        momentum.onTouchDown(55_000f, nowMs)
+        val capped = momentum.resolveLaunchVelocity(24_000f, nowMs + 80L, minVel, maxSingle)
+        assertEquals(maxSingle * FlingMomentumAccumulator.DEFAULT_MAX_VELOCITY_MULTIPLIER, capped, 0.01f)
+    }
+
+    @Test
+    fun highSpeedAccumulatedFlingNeverClampsAgainst64RowOverscanRunway() {
+        val physics = AndroidSplineFling(density = 3.0f, friction = 0.015f)
+        val state = LocalScrollBufferState()
+        val cellH = 46f
+        val overscanCap = 64
+        val maxScrollY = 2_000
+        var vpScrollY = maxScrollY
+
+        state.onSnapshot(
+            viewportScrollY = vpScrollY,
+            viewportAtBottom = true,
+            overscanAbove = overscanCap,
+            overscanBelow = 0,
+            maxScrollY = maxScrollY,
+            cellHeight = cellH,
+            remoteScroll = false,
+        )
+
+        // Simulate a 36,000 px/s accumulated fling (~948 rows) at 120fps with 2-frame (~16.6ms)
+        // background Ghostty snapshot latency.
+        val fling = physics.createFling(36_000f)
+        val dt = 1f / 120f
+        var t = 0f
+        var prevPos = 0f
+        val inFlightCommits = ArrayDeque<Pair<Int, Int>>() // (deliverAtFrame, deltaRows)
+        var frame = 0
+        var totalRefills = 0
+
+        while (t < fling.durationSec) {
+            frame++
+            t += dt
+            while (inFlightCommits.isNotEmpty() && inFlightCommits.first().first <= frame) {
+                val (_, deltaRows) = inFlightCommits.removeFirst()
+                vpScrollY = (vpScrollY + deltaRows).coerceIn(0, maxScrollY)
+                state.onSnapshot(
+                    viewportScrollY = vpScrollY,
+                    viewportAtBottom = vpScrollY >= maxScrollY,
+                    overscanAbove = minOf(overscanCap, vpScrollY),
+                    overscanBelow = minOf(overscanCap, maxScrollY - vpScrollY),
+                    maxScrollY = maxScrollY,
+                    cellHeight = cellH,
+                    remoteScroll = false,
+                )
+            }
+
+            val pos = fling.positionAt(t)
+            val deltaPx = pos - prevPos
+            prevPos = pos
+            val overscanAbove = minOf(overscanCap, vpScrollY)
+            val overscanBelow = minOf(overscanCap, maxScrollY - vpScrollY)
+            val step = state.applyDragPx(
+                deltaSnapY = deltaPx,
+                overscanAbove = overscanAbove,
+                overscanBelow = overscanBelow,
+                viewportScrollY = vpScrollY,
+                maxScrollY = maxScrollY,
+                cellHeight = cellH,
+            )
+            if (step.commitRows != 0) {
+                totalRefills++
+                inFlightCommits.addLast((frame + 2) to step.commitRows)
+            }
+
+            // Render offset must NEVER clamp against overscan bounds on any single frame!
+            val rendered = state.renderOffsetPx(overscanAbove, overscanBelow, cellH)
+            assertEquals(
+                "Frame $frame clamped overscan (offset=${state.offsetPx}, rendered=$rendered)",
+                state.offsetPx,
+                rendered,
+                0.01f,
+            )
+        }
+        assertTrue("Expected periodic background overscan refills", totalRefills in 40..80)
+        assertTrue("Expected ~940 rows traveled", abs(vpScrollY - (maxScrollY - 948)) < 40)
     }
 
     @Test
