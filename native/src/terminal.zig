@@ -36,8 +36,14 @@ const verbose_snapshot_perf_logs = false;
 //      0 = block, 1 = bar, 2 = underline, 3 = block_hollow)
 //  15  viewport_at_bottom (1 when the viewport shows the active area, i.e. the
 //      user hasn't scrolled back into history)
-const SNAPSHOT_HEADER_I32_COUNT = 16;
+//  16  remote_scroll (1 when the running app owns scrolling via alt-screen or
+//      mouse reporting; 0 when client-side Ghostty scrollback handles scrolling)
+//  17  overscan_above (number of extra cached rows serialized above viewport row 0)
+//  18  overscan_below (number of extra cached rows serialized below viewport end)
+//  19  max_scroll_y (screen.y of the active top row; viewport_scroll_y ranges in 0..max_scroll_y)
+const SNAPSHOT_HEADER_I32_COUNT = 20;
 const SNAPSHOT_CELL_SIZE_BYTES = 11;
+const OVERSCAN_ROWS: u16 = 32;
 // Flag bit set on a cell whose codepoint has additional grapheme codepoints
 // in the extras section.
 const CELL_FLAG_HAS_GRAPHEME: u8 = 1 << 6;
@@ -526,6 +532,7 @@ fn adoptTerminal(io: std.Io, terminal: *ChuchuTerminal, inner: ghostty.Terminal,
     };
     terminal.stream = .init(.{ .handler = &terminal.stream_handler, .allocator = allocator });
     if (grapheme_mode) enableGraphemeClusterMode(terminal);
+    terminal.render_state.overscan_request = .{ .above = OVERSCAN_ROWS, .below = OVERSCAN_ROWS };
 
     update_render_state(terminal);
     return chuchuHandleFromPtr(terminal);
@@ -647,6 +654,12 @@ export fn Java_dev_jwise_rhubarb_ghostty_GhosttyBridge_nativeScroll(env: *c.JNIE
     _ = env;
     _ = thiz;
     chuchu_scroll(handle, delta, x, y);
+}
+
+export fn Java_dev_jwise_rhubarb_ghostty_GhosttyBridge_nativeScrollViewport(env: *c.JNIEnv, thiz: c.jobject, handle: c.jlong, delta: c.jint) callconv(.c) void {
+    _ = env;
+    _ = thiz;
+    chuchu_scroll_viewport(handle, delta);
 }
 
 export fn Java_dev_jwise_rhubarb_ghostty_GhosttyBridge_nativeScrollToActive(env: *c.JNIEnv, thiz: c.jobject, handle: c.jlong) callconv(.c) void {
@@ -929,8 +942,12 @@ export fn chuchu_build_text_snapshot(handle: c.jlong, out_size: [*c]usize) callc
 
     const cols: usize = terminal.render_state.cols;
     const rows: usize = terminal.render_state.rows;
+    const range = terminal.render_state.rowDataRange();
+    const overscan_above: usize = terminal.render_state.overscan.above;
+    const overscan_below: usize = terminal.render_state.overscan.below;
+    const total_rows: usize = overscan_above + rows + overscan_below;
     const header_size = SNAPSHOT_HEADER_I32_COUNT * @sizeOf(i32);
-    const grid_size = cols * rows * SNAPSHOT_CELL_SIZE_BYTES;
+    const grid_size = cols * total_rows * SNAPSHOT_CELL_SIZE_BYTES;
     const base_total_size = header_size + grid_size;
 
     var buffer = ensureListSize(&terminal.snapshot_buffer, base_total_size) orelse return null;
@@ -948,14 +965,11 @@ export fn chuchu_build_text_snapshot(handle: c.jlong, out_size: [*c]usize) callc
     writeIntLe(i32, buffer[0..base_total_size], 40, terminal.render_state.colors.foreground.b);
     // extras_offset gets patched after we know whether extras exist.
     writeIntLe(i32, buffer[0..base_total_size], 44, 0);
-    // viewport_scroll_y: stable screen.y of the content currently at
-    // viewport row 0. The host subtracts this across snapshots to remap a
-    // selection anchor that must track content, not screen position.
-    const viewport_scroll_y: i32 = blk: {
-        const pages = &terminal.terminal.screens.active.pages;
-        const vp_top = pages.pointFromPin(.screen, pages.getTopLeft(.viewport)) orelse break :blk 0;
-        break :blk @intCast(vp_top.screen.y);
-    };
+    const pages = &terminal.terminal.screens.active.pages;
+    const vp_point = pages.pointFromPin(.screen, pages.getTopLeft(.viewport));
+    const act_point = pages.pointFromPin(.screen, pages.getTopLeft(.active));
+    const viewport_scroll_y: i32 = if (vp_point) |vp| @intCast(vp.screen.y) else 0;
+    const max_scroll_y: i32 = if (act_point) |act| @intCast(act.screen.y) else 0;
     writeIntLe(i32, buffer[0..base_total_size], 48, viewport_scroll_y);
     // app_handles_selection_drag: 1 only for drag-reporting mouse modes
     // (DECSET 1002/1003). Click-only mouse modes still allow the host to keep
@@ -969,14 +983,14 @@ export fn chuchu_build_text_snapshot(handle: c.jlong, out_size: [*c]usize) callc
         .block_hollow => 3,
     };
     writeIntLe(i32, buffer[0..base_total_size], 56, cursor_style);
-    const viewport_at_bottom: i32 = blk: {
-        const pages = &terminal.terminal.screens.active.pages;
-        if (pages.viewport == .active) break :blk 1;
-        const vp = pages.pointFromPin(.screen, pages.getTopLeft(.viewport)) orelse break :blk 1;
-        const act = pages.pointFromPin(.screen, pages.getTopLeft(.active)) orelse break :blk 1;
-        break :blk if (vp.screen.y >= act.screen.y) 1 else 0;
-    };
+    const viewport_at_bottom: i32 = if (pages.viewport == .active or viewport_scroll_y >= max_scroll_y) 1 else 0;
     writeIntLe(i32, buffer[0..base_total_size], 60, viewport_at_bottom);
+    const in_alt_screen = terminal.terminal.screens.active_key == .alternate;
+    const remote_scroll: i32 = if (in_alt_screen or terminal.terminal.flags.mouse_event != .none) 1 else 0;
+    writeIntLe(i32, buffer[0..base_total_size], 64, remote_scroll);
+    writeIntLe(i32, buffer[0..base_total_size], 68, @intCast(overscan_above));
+    writeIntLe(i32, buffer[0..base_total_size], 72, @intCast(overscan_below));
+    writeIntLe(i32, buffer[0..base_total_size], 76, max_scroll_y);
 
     terminal.snapshot_extras_scratch.clearRetainingCapacity();
     var extras_records: usize = 0;
@@ -985,7 +999,7 @@ export fn chuchu_build_text_snapshot(handle: c.jlong, out_size: [*c]usize) callc
     const row_slice = terminal.render_state.row_data.slice();
     const row_cells = row_slice.items(.cells);
     var cell_index: usize = 0;
-    for (row_cells[0..rows]) |cells| {
+    for (row_cells[range.start..range.end]) |cells| {
         const cell_slice = cells.slice();
         const render_cells = cell_slice.items(.raw);
         const graphemes = cell_slice.items(.grapheme);
@@ -1231,9 +1245,13 @@ fn prepareImageData(image_id: u32, image: ghostty.kitty.graphics.Image) ?Prepare
 export fn chuchu_build_image_snapshot(handle: c.jlong, out_size: [*c]usize) callconv(.c) ?[*]u8 {
     const terminal = chuchuFromHandle(handle) orelse return null;
     if (out_size == null) return null;
+    if (terminal.terminal.screens.active.kitty_images.placements.count() == 0) {
+        out_size.* = 0;
+        return null;
+    }
     logKittyState("image_snapshot_begin", terminal);
 
-    update_render_state(terminal);
+    if (terminal.render_state.rows == 0) update_render_state(terminal);
 
     var found: [MAX_KITTY_IMAGES]ghostty.RenderState.ImagePlacement = undefined;
     var found_count: usize = 0;
@@ -1418,7 +1436,7 @@ export fn chuchu_write_remote(handle: c.jlong, data_ptr: [*c]const u8, data_len:
     if (data_ptr == null or data_len == 0) return;
     const data = data_ptr[0..data_len];
     terminal.stream.nextSlice(data);
-    update_render_state(terminal);
+    updateMetadata(terminal);
 }
 
 export fn chuchu_resize(handle: c.jlong, cols: c.jint, rows: c.jint, cell_width: c.jint, cell_height: c.jint) callconv(.c) void {
@@ -1455,27 +1473,34 @@ export fn chuchu_resize(handle: c.jlong, cols: c.jint, rows: c.jint, cell_width:
     update_render_state(terminal);
 }
 
+export fn chuchu_scroll_viewport(handle: c.jlong, delta: c.jint) callconv(.c) void {
+    const terminal = chuchuFromHandle(handle) orelse return;
+    if (delta != 0) terminal.terminal.scrollViewport(.{ .delta = @intCast(delta) });
+}
+
 export fn chuchu_scroll(handle: c.jlong, delta: c.jint, x: c.jfloat, y: c.jfloat) callconv(.c) void {
     const terminal = chuchuFromHandle(handle) orelse return;
+    if (delta == 0) return;
 
-    // Check if we're in alternate screen mode (used by vim, tmux, less, etc.)
-    const alt_screen = terminal.terminal.modes.get(.alt_screen);
-    const alt_screen_legacy = terminal.terminal.modes.get(.alt_screen_legacy);
-    const alt_screen_1049 = terminal.terminal.modes.get(.alt_screen_save_cursor_clear_enter);
-    const in_alt_screen = alt_screen or alt_screen_legacy or alt_screen_1049;
-
-    // Check if mouse reporting is enabled (any mode other than none)
+    const in_alt_screen = terminal.terminal.screens.active_key == .alternate;
     const mouse_reporting_enabled = terminal.terminal.flags.mouse_event != .none;
 
-    if (in_alt_screen or mouse_reporting_enabled) {
-        // Send mouse scroll events to the application.
-        // Negative delta = scroll up (older content) → button 4.
-        // Positive delta = scroll down (newer content) → button 5.
+    if (in_alt_screen and !mouse_reporting_enabled) {
+        // Alternate scroll: send cursor up/down keys (matching Ghostty desktop Surface.zig).
+        const scroll_count: usize = @min(@as(usize, 64), @max(1, @abs(delta)));
+        const seq: []const u8 = if (terminal.terminal.modes.get(.cursor_keys))
+            (if (delta < 0) "\x1bOA" else "\x1bOB")
+        else
+            (if (delta < 0) "\x1b[A" else "\x1b[B");
+        var i: usize = 0;
+        while (i < scroll_count) : (i += 1) {
+            appendPtyWrite(terminal, seq);
+        }
+    } else if (in_alt_screen or mouse_reporting_enabled) {
+        // Send mouse scroll press events to the application (matching Ghostty desktop).
         const button: u8 = if (delta < 0) 4 else 5;
-        const scroll_count: usize = @max(1, @abs(delta));
+        const scroll_count: usize = @min(@as(usize, 64), @max(1, @abs(delta)));
 
-        // Use the gesture position so mouse-aware programs like tmux route the
-        // wheel event to the pane under the user's finger.
         const max_x: f32 = @as(f32, @floatFromInt(@max(terminal.terminal.width_px, 1) - 1));
         const max_y: f32 = @as(f32, @floatFromInt(@max(terminal.terminal.height_px, 1) - 1));
         const scroll_x: f32 = @min(@max(@as(f32, x), 0), max_x);
@@ -1486,7 +1511,6 @@ export fn chuchu_scroll(handle: c.jlong, delta: c.jint, x: c.jfloat, y: c.jfloat
         var last_cell: ?ghostty.point.Coordinate = null;
         const opts = ghosttyMouseEncodeOptions(terminal, false, true, &last_cell);
 
-        // Send scroll_count press/release pairs to match scroll magnitude.
         var i: usize = 0;
         while (i < scroll_count) : (i += 1) {
             const press_event: ghostty.input.MouseEncodeEvent = .{
@@ -1496,17 +1520,8 @@ export fn chuchu_scroll(handle: c.jlong, delta: c.jint, x: c.jfloat, y: c.jfloat
                 .pos = .{ .x = scroll_x, .y = scroll_y },
             };
             ghostty.input.encodeMouse(&writer, press_event, opts) catch {};
-
-            const release_event: ghostty.input.MouseEncodeEvent = .{
-                .action = .release,
-                .button = @fromBackingInt(@intCast(button)),
-                .mods = .{},
-                .pos = .{ .x = scroll_x, .y = scroll_y },
-            };
-            ghostty.input.encodeMouse(&writer, release_event, opts) catch {};
         }
 
-        // Send encoded events to PTY
         const encoded = writer.buffered();
         if (encoded.len > 0) {
             appendPtyWrite(terminal, encoded);

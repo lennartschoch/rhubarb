@@ -1,34 +1,40 @@
 // Adapted from chuchu (https://github.com/jossephus/chuchu, MIT; see native/LICENSE-chuchu).
 package dev.jwise.rhubarb.ghostty
 
-
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
-
-import androidx.core.content.res.ResourcesCompat
 import android.view.ViewConfiguration
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -36,15 +42,18 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.round
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.withTimeoutOrNull
 
 @Composable
 fun TerminalCanvas(
@@ -55,6 +64,8 @@ fun TerminalCanvas(
     // Rhubarb: with fitSnapshotToCanvas, scale to the canvas width and anchor the bottom
     // rows (the prompt) when the grid is taller than the canvas, instead of fitting both ways.
     fitWidth: Boolean = false,
+    // Rhubarb: true only when a parent horizontalScroll can actually pan (zoomed Mac-width grid).
+    canHorizontalPan: Boolean = false,
     // Rhubarb: long-press always selects text on the phone, even when the program reports
     // mouse drags (Claude Code does), since a drag sent to the Mac would select there instead.
     clientSelectionOnly: Boolean = false,
@@ -74,6 +85,13 @@ fun TerminalCanvas(
     onPrimaryClick: (x: Float, y: Float) -> Unit = { _, _ -> },
     onAppSelectionDrag: (action: Int, x: Float, y: Float) -> Unit = { _, _, _ -> },
     onScroll: (delta: Int, x: Float, y: Float) -> Unit = { _, _, _ -> },
+    // Rhubarb: fast local scrollback viewport commit (pairs with overscan row caching).
+    onLocalScroll: ((deltaRows: Int) -> Unit)? = null,
+    // Rhubarb: coalesced host wheel events for alt-screen / mouse-reporting programs.
+    onRemoteWheel: ((deltaLines: Int, col: Int, row: Int) -> Unit)? = null,
+    onCancelRemoteWheel: () -> Unit = {},
+    // Rhubarb: incremented by caller when jumping to bottom to cancel active flings immediately.
+    scrollToBottomTick: Int = 0,
     minFontSizeSp: Float = 1f,
     maxFontSizeSp: Float = Float.MAX_VALUE,
     onFontSizeChange: (sizeSp: Float) -> Unit = {},
@@ -89,6 +107,7 @@ fun TerminalCanvas(
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
+    val coroutineScope = rememberCoroutineScope()
     val fontSizePx = with(density) { fontSizeSp.sp.toPx() }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     var lastResizedGrid by remember { mutableStateOf(Pair(0, 0)) }
@@ -96,6 +115,8 @@ fun TerminalCanvas(
     val androidViewConfiguration = remember(context) { ViewConfiguration.get(context) }
     val touchSlopPx = remember(androidViewConfiguration) { androidViewConfiguration.scaledTouchSlop.toFloat() }
     val longPressSlopPx = remember(touchSlopPx) { touchSlopPx * 1.5f }
+    val minFlingVelocityPx = remember(androidViewConfiguration) { androidViewConfiguration.scaledMinimumFlingVelocity.toFloat() }
+    val maxFlingVelocityPx = remember(androidViewConfiguration) { androidViewConfiguration.scaledMaximumFlingVelocity.toFloat() }
     val longPressTimeoutMillis = remember { ViewConfiguration.getLongPressTimeout().toLong() }
     val autoScrollEdgeZonePx = with(density) { 48.dp.toPx() }
     val autoScrollIntervalMs = 55L
@@ -129,10 +150,6 @@ fun TerminalCanvas(
             typeface = fallbackTypeface
         }
     }
-    // System typeface paint used for color emoji + ZWJ/VS16 shaping. The
-    // "symbols" Nerd Font has no color emoji or ZWJ shaping, so emoji clusters
-    // (families, flags, ❤️‍🔥, 🧑‍💻, …) must go through this paint to hit
-    // Android's NotoColorEmoji fallback.
     val emojiTextPaint = remember(fontSizePx) {
         Paint().apply {
             isAntiAlias = true
@@ -159,13 +176,10 @@ fun TerminalCanvas(
             for (cp in 33..126) this[cp] = cp.toChar().toString()
         }
     }
-    // Paint-choice caches depend on every typeface in the fallback chain.
     val singlePaintChoiceCache = remember(primaryTypeface, symbolsTypeface, fallbackTypeface) {
         HashMap<Int, Int>(256)
     }
-    // Rhubarb: codepoints no font on the phone can draw, swapped for a close look-alike.
     val substituteCache = remember(primaryTypeface, fallbackTypeface) { HashMap<Int, Int>(16) }
-    // Multi-codepoint grapheme cluster paint choice cache.
     val clusterPaintChoiceCache = remember(primaryTypeface, symbolsTypeface, fallbackTypeface) {
         HashMap<String, Int>(64)
     }
@@ -177,9 +191,6 @@ fun TerminalCanvas(
     val baselineOffset = -fontMetrics.ascent
     val cellWidthInt = max(1, ceil(cellWidthPx).toInt())
     val cellHeightInt = max(1, ceil(cellHeightPx).toInt())
-    // Snap cell dimensions to integers so the renderer agrees with Ghostty's
-    // internal grid.  This eliminates sub-pixel drift that accumulates across
-    // rows/columns and misaligns Kitty images.
     val cellWidth = cellWidthInt.toFloat()
     val cellHeight = cellHeightInt.toFloat()
     val selectionBackgroundArgb = selectionBackgroundColor.toArgb()
@@ -187,6 +198,63 @@ fun TerminalCanvas(
     val hasSelectionFg = selectionForegroundArgb != null
     val cursorColorArgb = cursorColor.toArgb()
     val cursorTextColorArgb = cursorTextColor?.toArgb()
+
+    // Client-side smooth scroll state layered over snapshot overscan rows (zero-recomposition Draw reads).
+    val localScrollState = remember { LocalScrollBufferState() }
+    val visualOffsetPxState = remember { mutableFloatStateOf(0f) }
+    val activeFlingJobRef = remember { arrayOf<Job?>(null) }
+    var scrollbarActive by remember { mutableStateOf(false) }
+    var scrollbarPulse by remember { mutableIntStateOf(0) }
+    val scrollbarAlpha by animateFloatAsState(
+        targetValue = if (scrollbarActive) 1f else 0f,
+        animationSpec = tween(durationMillis = if (scrollbarActive) 80 else 420),
+        label = "scrollbarAlpha",
+    )
+
+    // Reconcile snapshot overscan rebase synchronously BEFORE Canvas draws so viewport shifts never flicker.
+    val lastReconciledRef = remember { arrayOf<TerminalSnapshot?>(null) }
+    if (lastReconciledRef[0] !== snapshot) {
+        lastReconciledRef[0] = snapshot
+        localScrollState.onSnapshot(
+            viewportScrollY = snapshot.viewportScrollY,
+            viewportAtBottom = snapshot.viewportAtBottom,
+            overscanAbove = snapshot.overscanAbove,
+            overscanBelow = snapshot.overscanBelow,
+            maxScrollY = snapshot.maxScrollY,
+            cellHeight = cellHeight,
+            remoteScroll = snapshot.remoteScroll,
+        )
+        visualOffsetPxState.floatValue = localScrollState.renderOffsetPx(
+            snapshot.overscanAbove,
+            snapshot.overscanBelow,
+            cellHeight,
+        )
+    }
+
+    LaunchedEffect(scrollToBottomTick) {
+        if (scrollToBottomTick > 0) {
+            activeFlingJobRef[0]?.cancel()
+            activeFlingJobRef[0] = null
+            localScrollState.reset()
+            visualOffsetPxState.floatValue = 0f
+        }
+    }
+
+    LaunchedEffect(scrollbarPulse) {
+        if (scrollbarPulse == 0) return@LaunchedEffect
+        scrollbarActive = true
+        delay(800)
+        if (activeFlingJobRef[0]?.isActive != true) {
+            scrollbarActive = false
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            activeFlingJobRef[0]?.cancel()
+            activeFlingJobRef[0] = null
+        }
+    }
 
     val currentOnSelectionChanged = rememberUpdatedState(onSelectionChanged)
     val currentSnapshot = rememberUpdatedState(snapshot)
@@ -196,6 +264,9 @@ fun TerminalCanvas(
     val currentOnPrimaryClick = rememberUpdatedState(onPrimaryClick)
     val currentOnAppSelectionDrag = rememberUpdatedState(onAppSelectionDrag)
     val currentOnScroll = rememberUpdatedState(onScroll)
+    val currentOnLocalScroll = rememberUpdatedState(onLocalScroll)
+    val currentOnRemoteWheel = rememberUpdatedState(onRemoteWheel)
+    val currentOnCancelRemoteWheel = rememberUpdatedState(onCancelRemoteWheel)
     val currentOnFontSizeChange = rememberUpdatedState(onFontSizeChange)
     val currentFontSizeSp = rememberUpdatedState(fontSizeSp)
     val currentMinFontSizeSp = rememberUpdatedState(minFontSizeSp)
@@ -204,9 +275,12 @@ fun TerminalCanvas(
     val currentCellHeight = rememberUpdatedState(cellHeight)
     val currentFitSnapshotToCanvas = rememberUpdatedState(fitSnapshotToCanvas)
     val currentFitWidth = rememberUpdatedState(fitWidth)
+    val currentCanHorizontalPan = rememberUpdatedState(canHorizontalPan)
     val currentHaptics = rememberUpdatedState(haptics)
     val currentTouchSlopPx = rememberUpdatedState(touchSlopPx)
     val currentLongPressSlopPx = rememberUpdatedState(longPressSlopPx)
+    val currentMinFlingVelocityPx = rememberUpdatedState(minFlingVelocityPx)
+    val currentMaxFlingVelocityPx = rememberUpdatedState(maxFlingVelocityPx)
     val currentOnLinkLongPress = rememberUpdatedState(onLinkLongPress)
     val currentOnPathLongPress = rememberUpdatedState(onPathLongPress)
     val currentLongPressTimeoutMillis = rememberUpdatedState(longPressTimeoutMillis)
@@ -218,19 +292,26 @@ fun TerminalCanvas(
     var selectionViewportBaseline by remember { mutableStateOf<Int?>(null) }
     var autoScrollingSelection by remember { mutableStateOf(false) }
 
-    val scrollDeltaChannel = remember { Channel<TerminalScrollDelta>(capacity = Channel.UNLIMITED) }
-    LaunchedEffect(scrollDeltaChannel) {
+    val autoScrollChannel = remember { Channel<TerminalScrollDelta>(capacity = Channel.UNLIMITED) }
+    LaunchedEffect(autoScrollChannel) {
         while (isActive) {
-            val first = scrollDeltaChannel.receive()
+            val first = autoScrollChannel.receive()
             var accumulated = first.delta
             var latest = first
             while (true) {
-                val next = scrollDeltaChannel.tryReceive().getOrNull() ?: break
+                val next = autoScrollChannel.tryReceive().getOrNull() ?: break
                 accumulated += next.delta
                 latest = next
             }
             if (accumulated != 0) {
-                currentOnScroll.value(accumulated, latest.x, latest.y)
+                val s = currentSnapshot.value
+                if (s.remoteScroll && s.viewportAtBottom && currentOnRemoteWheel.value != null) {
+                    val col = floor(latest.x / currentCellWidth.value).toInt().coerceIn(0, max(s.cols - 1, 0))
+                    val row = floor(latest.y / currentCellHeight.value).toInt().coerceIn(0, max(s.rows - 1, 0))
+                    currentOnRemoteWheel.value?.invoke(accumulated, col, row)
+                } else {
+                    currentOnLocalScroll.value?.invoke(accumulated) ?: currentOnScroll.value(accumulated, latest.x, latest.y)
+                }
             }
             withFrameNanos { }
         }
@@ -296,6 +377,23 @@ fun TerminalCanvas(
                 baseModifier.pointerInput(Unit) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+
+                        fun snapshotScale(s: TerminalSnapshot): Float {
+                            if (!currentFitSnapshotToCanvas.value) return 1f
+                            val cols = max(s.cols, 1)
+                            val rows = max(s.rows, 1)
+                            val contentWidth = cols * currentCellWidth.value
+                            val contentHeight = rows * currentCellHeight.value
+                            if (contentWidth <= 0f || contentHeight <= 0f) return 1f
+                            return fitTransform(
+                                canvasSize.width.toFloat(),
+                                canvasSize.height.toFloat(),
+                                contentWidth,
+                                contentHeight,
+                                currentFitWidth.value,
+                            ).scale.coerceAtLeast(0.01f)
+                        }
+
                         fun toSnapshotSpace(position: Offset, s: TerminalSnapshot): Offset {
                             if (!currentFitSnapshotToCanvas.value) return position
                             val cols = max(s.cols, 1)
@@ -303,11 +401,44 @@ fun TerminalCanvas(
                             val contentWidth = cols * currentCellWidth.value
                             val contentHeight = rows * currentCellHeight.value
                             if (contentWidth <= 0f || contentHeight <= 0f) return position
-                            val t = fitTransform(canvasSize.width.toFloat(), canvasSize.height.toFloat(), contentWidth, contentHeight, currentFitWidth.value)
+                            val t = fitTransform(
+                                canvasSize.width.toFloat(),
+                                canvasSize.height.toFloat(),
+                                contentWidth,
+                                contentHeight,
+                                currentFitWidth.value,
+                            )
                             if (t.scale <= 0f) return position
                             return Offset((position.x - t.offsetX) / t.scale, (position.y - t.offsetY) / t.scale)
                         }
-                        var dragRemainder = 0f
+
+                        fun isRemoteMode(s: TerminalSnapshot): Boolean =
+                            s.remoteScroll && s.viewportAtBottom && localScrollState.offsetPx == 0f
+
+                        fun settleLocalScroll() {
+                            val ch = currentCellHeight.value
+                            val commit = localScrollState.settle(ch)
+                            val s = currentSnapshot.value
+                            visualOffsetPxState.floatValue = localScrollState.renderOffsetPx(s.overscanAbove, s.overscanBelow, ch)
+                            if (commit != 0) {
+                                currentOnLocalScroll.value?.invoke(commit)
+                                    ?: currentOnScroll.value(commit, 0f, 0f)
+                            }
+                        }
+
+                        // Touching down while a fling is running stops it immediately (without opening keyboard).
+                        val caughtFling = activeFlingJobRef[0]?.isActive == true
+                        activeFlingJobRef[0]?.cancel()
+                        activeFlingJobRef[0] = null
+                        if (caughtFling) {
+                            currentOnCancelRemoteWheel.value()
+                            settleLocalScroll()
+                        }
+
+                        val velocityTracker = VelocityTracker()
+                        velocityTracker.addPosition(down.uptimeMillis, down.position)
+
+                        var remoteDragRemainder = 0f
                         var startPinchDistance: Float? = null
                         var anchorFontSp = 0f
                         var lastSentSp = 0f
@@ -322,12 +453,54 @@ fun TerminalCanvas(
                         var lastPointerPos = down.position
                         var autoScrollDir = 0
 
+                        fun applyVerticalDelta(deltaSnapY: Float, snapPos: Offset): Boolean {
+                            val s = currentSnapshot.value
+                            val ch = currentCellHeight.value
+                            if (isRemoteMode(s)) {
+                                remoteDragRemainder += (deltaSnapY * REMOTE_SCROLL_GAIN) / ch
+                                if (abs(remoteDragRemainder) >= 1f) {
+                                    val lines = remoteDragRemainder.toInt()
+                                    remoteDragRemainder -= lines
+                                    if (lines != 0) {
+                                        val col = floor(snapPos.x / currentCellWidth.value).toInt().coerceIn(0, max(s.cols - 1, 0))
+                                        val row = floor(snapPos.y / ch).toInt().coerceIn(0, max(s.rows - 1, 0))
+                                        val remoteCb = currentOnRemoteWheel.value
+                                        if (remoteCb != null) {
+                                            remoteCb(-lines, col, row)
+                                        } else {
+                                            currentOnScroll.value(-lines, snapPos.x, snapPos.y)
+                                        }
+                                    }
+                                }
+                                return false
+                            }
+                            val step = localScrollState.applyDragPx(
+                                deltaSnapY = deltaSnapY,
+                                overscanAbove = s.overscanAbove,
+                                overscanBelow = s.overscanBelow,
+                                viewportScrollY = s.viewportScrollY,
+                                maxScrollY = s.maxScrollY,
+                                cellHeight = ch,
+                            )
+                            visualOffsetPxState.floatValue = localScrollState.renderOffsetPx(
+                                s.overscanAbove,
+                                s.overscanBelow,
+                                ch,
+                            )
+                            if (s.maxScrollY > 0) scrollbarPulse++
+                            if (step.commitRows != 0) {
+                                currentOnLocalScroll.value?.invoke(step.commitRows)
+                                    ?: currentOnScroll.value(step.commitRows, snapPos.x, snapPos.y)
+                            }
+                            return step.hitBoundary
+                        }
+
                         try {
                             while (true) {
                                 val timeoutMs = (longPressDeadline - lastEventUptime).coerceAtLeast(1L)
                                 val inAutoScrollZone = dragMode == DragMode.ClientSelectionDrag && autoScrollDir != 0
                                 val event = when {
-                                    dragMode == DragMode.None && !didScroll && !didPinch && !didDragGesture ->
+                                    dragMode == DragMode.None && !didScroll && !didPinch && !didDragGesture && !caughtFling ->
                                         withTimeoutOrNull(timeoutMs) { awaitPointerEvent() }
                                     inAutoScrollZone ->
                                         withTimeoutOrNull(autoScrollIntervalMs) { awaitPointerEvent() }
@@ -336,6 +509,7 @@ fun TerminalCanvas(
 
                                 if (event == null) {
                                     if (dragMode == DragMode.None) {
+                                        settleLocalScroll()
                                         val s = currentSnapshot.value
                                         val downPos = toSnapshotSpace(down.position, s)
                                         val cell = s.cellAt(downPos.x, downPos.y, currentCellWidth.value, currentCellHeight.value)
@@ -350,9 +524,7 @@ fun TerminalCanvas(
                                             didDragGesture = true
                                         } else if (s.appHandlesSelectionDrag && !clientSelectionOnly) {
                                             currentOnAppSelectionDrag.value(TerminalMouseAction.Press, downPos.x, downPos.y)
-                                            currentHaptics.value.performHapticFeedback(
-                                                HapticFeedbackType.LongPress,
-                                            )
+                                            currentHaptics.value.performHapticFeedback(HapticFeedbackType.LongPress)
                                             didDragGesture = true
                                             dragMode = DragMode.AppMouseDrag
                                         } else if (startSelection(
@@ -363,9 +535,7 @@ fun TerminalCanvas(
                                                 currentOnSelectionChange.value,
                                             )
                                         ) {
-                                            currentHaptics.value.performHapticFeedback(
-                                                HapticFeedbackType.LongPress,
-                                            )
+                                            currentHaptics.value.performHapticFeedback(HapticFeedbackType.LongPress)
                                             dragMode = DragMode.ClientSelectionDrag
                                         }
                                         continue
@@ -377,9 +547,7 @@ fun TerminalCanvas(
                                         currentAutoScrollEdgeZonePx.value - pos.y
                                     }.coerceAtLeast(0f)
                                     val rows = (depth / currentCellHeight.value).toInt().coerceIn(1, 8)
-                                    scrollDeltaChannel.trySend(
-                                        TerminalScrollDelta(autoScrollDir * rows, pos.x, pos.y),
-                                    )
+                                    autoScrollChannel.trySend(TerminalScrollDelta(autoScrollDir * rows, pos.x, pos.y))
                                     continue
                                 }
 
@@ -394,11 +562,84 @@ fun TerminalCanvas(
                                         val s = currentSnapshot.value
                                         val releasePos = toSnapshotSpace(lastPointerPos, s)
                                         currentOnAppSelectionDrag.value(TerminalMouseAction.Release, releasePos.x, releasePos.y)
+                                        break
+                                    }
+                                    if (releasedDragMode == DragMode.VerticalScroll) {
+                                        val rawVy = velocityTracker.calculateVelocity().y
+                                        val clampedVy = rawVy.coerceIn(-currentMaxFlingVelocityPx.value, currentMaxFlingVelocityPx.value)
+                                        if (abs(clampedVy) > currentMinFlingVelocityPx.value) {
+                                            val s = currentSnapshot.value
+                                            val releaseSnapPos = toSnapshotSpace(lastPointerPos, s)
+                                            var flingVel = clampedVy
+                                            var flingRemoteRem = remoteDragRemainder
+                                            activeFlingJobRef[0] = coroutineScope.launch {
+                                                try {
+                                                    var prevNs = withFrameNanos { it }
+                                                    while (isActive && abs(flingVel) >= FlingPhysics.STOP_VELOCITY_PX_PER_SEC) {
+                                                        val nowNs = withFrameNanos { it }
+                                                        val dtSec = ((nowNs - prevNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                                                        prevNs = nowNs
+                                                        val (stepCanvasPx, nextVel) = FlingPhysics.step(flingVel, dtSec)
+                                                        flingVel = nextVel
+                                                        val snap = currentSnapshot.value
+                                                        val stepSnapPx = stepCanvasPx / snapshotScale(snap)
+                                                        if (isRemoteMode(snap)) {
+                                                            val ch = currentCellHeight.value
+                                                            flingRemoteRem += (stepSnapPx * REMOTE_SCROLL_GAIN) / ch
+                                                            if (abs(flingRemoteRem) >= 1f) {
+                                                                val lines = flingRemoteRem.toInt()
+                                                                flingRemoteRem -= lines
+                                                                if (lines != 0) {
+                                                                    val col = floor(releaseSnapPos.x / currentCellWidth.value)
+                                                                        .toInt().coerceIn(0, max(snap.cols - 1, 0))
+                                                                    val row = floor(releaseSnapPos.y / ch)
+                                                                        .toInt().coerceIn(0, max(snap.rows - 1, 0))
+                                                                    currentOnRemoteWheel.value?.invoke(-lines, col, row)
+                                                                        ?: currentOnScroll.value(-lines, releaseSnapPos.x, releaseSnapPos.y)
+                                                                }
+                                                            }
+                                                        } else {
+                                                            val ch = currentCellHeight.value
+                                                            val step = localScrollState.applyDragPx(
+                                                                deltaSnapY = stepSnapPx,
+                                                                overscanAbove = snap.overscanAbove,
+                                                                overscanBelow = snap.overscanBelow,
+                                                                viewportScrollY = snap.viewportScrollY,
+                                                                maxScrollY = snap.maxScrollY,
+                                                                cellHeight = ch,
+                                                            )
+                                                            visualOffsetPxState.floatValue = localScrollState.renderOffsetPx(
+                                                                snap.overscanAbove,
+                                                                snap.overscanBelow,
+                                                                ch,
+                                                            )
+                                                            if (snap.maxScrollY > 0) scrollbarPulse++
+                                                            if (step.commitRows != 0) {
+                                                                currentOnLocalScroll.value?.invoke(step.commitRows)
+                                                                    ?: currentOnScroll.value(step.commitRows, releaseSnapPos.x, releaseSnapPos.y)
+                                                            }
+                                                            if (step.hitBoundary) break
+                                                        }
+                                                    }
+                                                    if (isActive) {
+                                                        settleLocalScroll()
+                                                        scrollbarPulse++
+                                                    }
+                                                } finally {
+                                                    if (activeFlingJobRef[0] === coroutineContext[Job]) {
+                                                        activeFlingJobRef[0] = null
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            settleLocalScroll()
+                                        }
+                                        break
                                     }
                                     if (releasedDragMode != DragMode.None) {
                                         break
                                     }
-                                    if (!didScroll && !didPinch && !didDragGesture) {
+                                    if (!didScroll && !didPinch && !didDragGesture && !caughtFling) {
                                         val tapTime = event.changes.maxOfOrNull { it.uptimeMillis } ?: lastEventUptime
                                         val s = currentSnapshot.value
                                         val tapPos = toSnapshotSpace(down.position, s)
@@ -423,9 +664,7 @@ fun TerminalCanvas(
                                                 val wordRange = s.wordAt(cellIdx)
                                                 if (wordRange != null) {
                                                     currentOnSelectionChange.value(TerminalSelection(wordRange.first, wordRange.last))
-                                                    currentHaptics.value.performHapticFeedback(
-                                                        HapticFeedbackType.LongPress,
-                                                    )
+                                                    currentHaptics.value.performHapticFeedback(HapticFeedbackType.LongPress)
                                                 }
                                             }
                                         } else {
@@ -459,9 +698,7 @@ fun TerminalCanvas(
                                             .coerceIn(currentMinFontSizeSp.value, currentMaxFontSizeSp.value)
                                         if (steppedSp != lastSentSp) {
                                             currentOnFontSizeChange.value(steppedSp)
-                                            currentHaptics.value.performHapticFeedback(
-                                                HapticFeedbackType.TextHandleMove,
-                                            )
+                                            currentHaptics.value.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             lastSentSp = steppedSp
                                         }
                                     }
@@ -475,8 +712,9 @@ fun TerminalCanvas(
                                 val change = pressed.firstOrNull { it.id == lastSinglePointerId } ?: pressed.first().also {
                                     lastSinglePointerId = it.id
                                 }
+                                lastPointerPos = change.position
+                                velocityTracker.addPosition(change.uptimeMillis, change.position)
 
-                                // Selection drag takes priority once activated
                                 val s = currentSnapshot.value
                                 val changePos = toSnapshotSpace(change.position, s)
                                 val changePrevPos = toSnapshotSpace(change.previousPosition, s)
@@ -488,7 +726,6 @@ fun TerminalCanvas(
                                     currentCellHeight.value,
                                 )
                                 if (dragMode == DragMode.AppMouseDrag) {
-                                    lastPointerPos = change.position
                                     autoScrollDir = 0
                                     autoScrollingSelection = false
                                     if (change.position != change.previousPosition) {
@@ -498,7 +735,6 @@ fun TerminalCanvas(
                                     continue
                                 }
                                 if (dragMode == DragMode.ClientSelectionDrag && selectedCell != null) {
-                                    lastPointerPos = change.position
                                     updateSelectionDrag(
                                         existing = currentSelectionState.value,
                                         selectedCell = selectedCell,
@@ -515,43 +751,42 @@ fun TerminalCanvas(
                                     }
                                     continue
                                 }
-
-                                val dragX = changePos.x - changePrevPos.x
-                                val dragY = changePos.y - changePrevPos.y
-                                val movedDistance = hypot(
-                                    (changePos.x - downPos.x).toDouble(),
-                                    (changePos.y - downPos.y).toDouble(),
-                                ).toFloat()
-                                val abortSlopPx = if (dragMode != DragMode.None) {
-                                    currentTouchSlopPx.value
-                                } else {
-                                    currentLongPressSlopPx.value
+                                if (dragMode == DragMode.HorizontalPan) {
+                                    continue
                                 }
-                                if (movedDistance > abortSlopPx) {
+
+                                if (dragMode == DragMode.VerticalScroll) {
+                                    val dragY = changePos.y - changePrevPos.y
+                                    if (dragY != 0f) {
+                                        applyVerticalDelta(dragY, changePos)
+                                    }
+                                    if (change.position != change.previousPosition) {
+                                        change.consume()
+                                    }
+                                    continue
+                                }
+
+                                // DragMode.None: lock axis cleanly as soon as standard touch slop is crossed.
+                                val totalDx = abs(change.position.x - down.position.x)
+                                val totalDy = abs(change.position.y - down.position.y)
+                                val movedCanvasDist = hypot(totalDx.toDouble(), totalDy.toDouble()).toFloat()
+                                if (movedCanvasDist > currentTouchSlopPx.value) {
                                     didDragGesture = true
                                     if (currentSelectionState.value != null && !selectionCleared) {
                                         currentOnSelectionChange.value(null)
                                         selectionCleared = true
                                     }
-                                }
-                                autoScrollDir = 0
-                                autoScrollingSelection = false
-                                val verticalIntent = abs(dragY) > abs(dragX) * 1.2f
-                                if (verticalIntent) {
-                                    dragRemainder += dragY / currentCellHeight.value
-                                }
-
-                                if (didDragGesture && abs(dragRemainder) >= 1f) {
-                                    val delta = dragRemainder.toInt()
-                                    dragRemainder -= delta
-                                    if (delta != 0) {
+                                    if (currentCanHorizontalPan.value && totalDx > totalDy * 1.15f) {
+                                        dragMode = DragMode.HorizontalPan
+                                    } else {
+                                        dragMode = DragMode.VerticalScroll
                                         didScroll = true
-                                        scrollDeltaChannel.trySend(TerminalScrollDelta(-delta, changePos.x, changePos.y))
+                                        val initialDragY = changePos.y - downPos.y
+                                        if (initialDragY != 0f) {
+                                            applyVerticalDelta(initialDragY, changePos)
+                                        }
+                                        change.consume()
                                     }
-                                }
-
-                                if (change.position != change.previousPosition) {
-                                    change.consume()
                                 }
                             }
                         } finally {
@@ -559,11 +794,7 @@ fun TerminalCanvas(
                             if (dragMode == DragMode.AppMouseDrag) {
                                 val s = currentSnapshot.value
                                 val releasePos = toSnapshotSpace(lastPointerPos, s)
-                                currentOnAppSelectionDrag.value(
-                                    TerminalMouseAction.Release,
-                                    releasePos.x,
-                                    releasePos.y,
-                                )
+                                currentOnAppSelectionDrag.value(TerminalMouseAction.Release, releasePos.x, releasePos.y)
                             }
                         }
                     }
@@ -574,6 +805,9 @@ fun TerminalCanvas(
     Canvas(modifier = canvasModifier) {
         val cols = max(snapshot.cols, 1)
         val rows = max(snapshot.rows, 1)
+        val totalBufferRows = max(snapshot.totalBufferRows, rows)
+        val overscanAbove = snapshot.overscanAbove
+        val vpCellOffset = overscanAbove * cols
         val contentWidth = cols * cellWidth
         val contentHeight = rows * cellHeight
         val fit = if (fitSnapshotToCanvas && contentWidth > 0f && contentHeight > 0f) {
@@ -581,13 +815,20 @@ fun TerminalCanvas(
         } else {
             FitTransform(1f, 0f, 0f)
         }
-        val previewScale = fit.scale
+        val previewScale = fit.scale.coerceAtLeast(0.01f)
         val contentOffsetX = fit.offsetX
         val contentOffsetY = fit.offsetY
+        val scrollOffset = if (snapshot.remoteScroll && snapshot.viewportAtBottom) 0f else visualOffsetPxState.floatValue
         val sel = selection?.normalized(snapshot.codepoints.size)
         val selStart = sel?.first ?: -1
         val selEnd = sel?.last ?: -1
         val hasSel = sel != null
+
+        val bufCodepoints = snapshot.bufferCodepoints
+        val bufFg = snapshot.bufferFgArgb
+        val bufBg = snapshot.bufferBgArgb
+        val bufFlags = snapshot.bufferFlags
+        val bufExtras = snapshot.bufferGraphemeExtras
 
         drawRect(color = Color(snapshot.defaultBgArgb))
 
@@ -601,32 +842,42 @@ fun TerminalCanvas(
             val sb = drawBuffer
             val defaultBg = snapshot.defaultBgArgb
 
-            for (row in 0 until rows) {
-                val rowStart = row * cols
-                val y = row * cellHeight
+            val visibleTopY = -contentOffsetY / previewScale
+            val visibleBottomY = (size.height - contentOffsetY) / previewScale
+            val firstVpRow = floor((visibleTopY + scrollOffset) / cellHeight).toInt()
+            val lastVpRow = ceil((visibleBottomY + scrollOffset) / cellHeight).toInt() - 1
+            val firstBufRow = (firstVpRow + overscanAbove).coerceIn(0, totalBufferRows - 1)
+            val lastBufRow = (lastVpRow + overscanAbove).coerceIn(-1, totalBufferRows - 1)
+
+            for (bufRow in firstBufRow..lastBufRow) {
+                val vpRow = bufRow - overscanAbove
+                val rowStart = bufRow * cols
+                val rowEnd = minOf(rowStart + cols, bufCodepoints.size)
+                val y = vpRow * cellHeight - scrollOffset
                 val baseline = y + baselineOffset
 
                 // Background runs
                 var i = rowStart
-                val rowEnd = rowStart + cols
                 while (i < rowEnd) {
-                    val iSelected = hasSel && i in selStart..selEnd
+                    val vpI = i - vpCellOffset
+                    val iSelected = hasSel && vpI in selStart..selEnd
                     val iInverse = !iSelected &&
-                        (snapshot.flags[i].toInt() and TerminalSnapshot.CELL_FLAG_INVERSE) != 0
+                        (bufFlags[i].toInt() and TerminalSnapshot.CELL_FLAG_INVERSE) != 0
                     val bg = when {
                         iSelected -> selectionBackgroundArgb
-                        iInverse -> snapshot.fgArgb[i]
-                        else -> snapshot.bgArgb[i]
+                        iInverse -> bufFg[i]
+                        else -> bufBg[i]
                     }
                     var j = i + 1
                     while (j < rowEnd) {
-                        val jSelected = hasSel && j in selStart..selEnd
+                        val vpJ = j - vpCellOffset
+                        val jSelected = hasSel && vpJ in selStart..selEnd
                         val jInverse = !jSelected &&
-                            (snapshot.flags[j].toInt() and TerminalSnapshot.CELL_FLAG_INVERSE) != 0
+                            (bufFlags[j].toInt() and TerminalSnapshot.CELL_FLAG_INVERSE) != 0
                         val nextBg = when {
                             jSelected -> selectionBackgroundArgb
-                            jInverse -> snapshot.fgArgb[j]
-                            else -> snapshot.bgArgb[j]
+                            jInverse -> bufFg[j]
+                            else -> bufBg[j]
                         }
                         if (nextBg != bg || jInverse != iInverse) break
                         j++
@@ -646,7 +897,7 @@ fun TerminalCanvas(
 
                 // Rhubarb: find-in-scrollback matches on this row, behind the text.
                 if (searchMatches.isNotEmpty()) {
-                    val sy = snapshot.viewportScrollY + row
+                    val sy = snapshot.viewportScrollY + vpRow
                     for (m in searchMatches) {
                         if (sy < m.startY || sy > m.endY) continue
                         val x0 = if (sy == m.startY) m.startX else 0
@@ -659,24 +910,25 @@ fun TerminalCanvas(
                 // Text runs
                 i = rowStart
                 while (i < rowEnd) {
-                    val cp = displayCodepoint(snapshot.codepoints[i], substituteCache, primaryTextPaint, fallbackTextPaint, emojiTextPaint)
+                    val cp = displayCodepoint(bufCodepoints[i], substituteCache, primaryTextPaint, fallbackTextPaint, emojiTextPaint)
                     if (cp == 0 || cp == 32) {
                         i++
                         continue
                     }
 
-                    val firstFlags = snapshot.flags[i].toInt()
-                    val firstSelected = hasSel && i in selStart..selEnd
+                    val firstFlags = bufFlags[i].toInt()
+                    val vpI = i - vpCellOffset
+                    val firstSelected = hasSel && vpI in selStart..selEnd
                     val firstInverse = !firstSelected &&
                         (firstFlags and TerminalSnapshot.CELL_FLAG_INVERSE) != 0
                     val fg = when {
                         firstSelected && hasSelectionFg -> selectionForegroundArgb
-                        firstInverse -> snapshot.bgArgb[i]
-                        else -> snapshot.fgArgb[i]
+                        firstInverse -> bufBg[i]
+                        else -> bufFg[i]
                     }
                     val styleBits = firstFlags and TEXT_STYLE_MASK
-                    val firstExtras = snapshot.graphemeExtras[i]
-                    val firstGlyph = if (firstExtras == null || firstExtras.isEmpty()) null else snapshot.glyphAt(i)
+                    val firstExtras = bufExtras[i]
+                    val firstGlyph = if (firstExtras == null || firstExtras.isEmpty()) null else snapshot.bufferGlyphAt(i)
                     val firstPaintChoice = if (firstGlyph == null) {
                         pickPaintChoice(
                             codepoint = cp,
@@ -700,23 +952,24 @@ fun TerminalCanvas(
                     sb.setLength(0)
                     if (firstGlyph == null) sb.appendCodePoint(cp) else sb.append(firstGlyph)
                     val startCol = i - rowStart
-                    val firstIsWide = i + 1 < rowEnd && snapshot.isSpacerContinuation(i + 1)
+                    val firstIsWide = i + 1 < rowEnd && snapshot.isBufferSpacerContinuation(i + 1)
                     var j = if (firstIsWide) i + 2 else i + 1
 
                     while (j < rowEnd) {
-                        val c = displayCodepoint(snapshot.codepoints[j], substituteCache, primaryTextPaint, fallbackTextPaint, emojiTextPaint)
+                        val c = displayCodepoint(bufCodepoints[j], substituteCache, primaryTextPaint, fallbackTextPaint, emojiTextPaint)
                         if (c == 0) break
-                        if (c == 32 && !snapshot.isSpacerContinuation(j)) break
-                        if (j + 1 < rowEnd && snapshot.isSpacerContinuation(j + 1)) break
+                        if (c == 32 && !snapshot.isBufferSpacerContinuation(j)) break
+                        if (j + 1 < rowEnd && snapshot.isBufferSpacerContinuation(j + 1)) break
 
-                        val jFlags = snapshot.flags[j].toInt()
-                        val jSelected = hasSel && j in selStart..selEnd
+                        val jFlags = bufFlags[j].toInt()
+                        val vpJ = j - vpCellOffset
+                        val jSelected = hasSel && vpJ in selStart..selEnd
                         val jInverse = !jSelected &&
                             (jFlags and TerminalSnapshot.CELL_FLAG_INVERSE) != 0
                         val nextFg = when {
                             jSelected && hasSelectionFg -> selectionForegroundArgb
-                            jInverse -> snapshot.bgArgb[j]
-                            else -> snapshot.fgArgb[j]
+                            jInverse -> bufBg[j]
+                            else -> bufFg[j]
                         }
                         if (nextFg != fg) break
                         if ((jFlags and TEXT_STYLE_MASK) != styleBits) break
@@ -726,8 +979,8 @@ fun TerminalCanvas(
                             continue
                         }
 
-                        val extras = snapshot.graphemeExtras[j]
-                        val glyph = if (extras == null || extras.isEmpty()) null else snapshot.glyphAt(j)
+                        val extras = bufExtras[j]
+                        val glyph = if (extras == null || extras.isEmpty()) null else snapshot.bufferGlyphAt(j)
                         val nextPaintChoice = if (glyph == null) {
                             pickPaintChoice(
                                 codepoint = c,
@@ -771,27 +1024,23 @@ fun TerminalCanvas(
                 }
             }
 
-            // Images: origin from cell coords (same cell size as text, so it lands
-            // on the grid); size is libghostty's scaled dest_w/dest_h, already
-            // centered by cell_*_offset. Don't recompute size as grid*cell.
+            // Images (shifted smoothly with scrollOffset alongside text rows).
             for (img in snapshot.images) {
                 val srcRect = Rect(img.srcX, img.srcY, img.srcX + img.srcW, img.srcY + img.srcH)
                 val imgDestX = (img.cellCol * cellWidth + img.cellXOffset.toFloat()).toInt()
-                val imgDestY = (img.cellRow * cellHeight + img.cellYOffset.toFloat()).toInt()
-                val imgDestW = img.destW
-                val imgDestH = img.destH
+                val imgDestY = (img.cellRow * cellHeight - scrollOffset + img.cellYOffset.toFloat()).toInt()
                 val dstRect = RectF(
                     imgDestX.toFloat(),
                     imgDestY.toFloat(),
-                    (imgDestX + imgDestW).toFloat(),
-                    (imgDestY + imgDestH).toFloat(),
+                    (imgDestX + img.destW).toFloat(),
+                    (imgDestY + img.destH).toFloat(),
                 )
                 nCanvas.drawBitmap(img.bitmap, srcRect, dstRect, null)
             }
 
             if (snapshot.cursorVisible && snapshot.cursorX in 0 until cols && snapshot.cursorY in 0 until rows) {
                 val cursorLeft = snapshot.cursorX * cellWidth
-                val cursorTop = snapshot.cursorY * cellHeight
+                val cursorTop = snapshot.cursorY * cellHeight - scrollOffset
                 cursorPaint.color = cursorColorArgb
                 when (snapshot.cursorStyle) {
                     TerminalSnapshot.CURSOR_STYLE_BAR -> {
@@ -894,8 +1143,30 @@ fun TerminalCanvas(
             }
             nCanvas.restore()
         }
+
+        // Subtle, 120fps scrollbar thumb while actively scrolling through local scrollback history.
+        if (!snapshot.remoteScroll && snapshot.maxScrollY > 0 && scrollbarAlpha > 0.01f && size.height > 0f) {
+            val totalLines = (snapshot.maxScrollY + rows).toFloat()
+            val trackPad = 6.dp.toPx()
+            val trackH = (size.height - trackPad * 2f).coerceAtLeast(1f)
+            val thumbH = (trackH * (rows / totalLines)).coerceIn(28.dp.toPx(), trackH * 0.85f)
+            val visualRow = (snapshot.viewportScrollY + scrollOffset / cellHeight)
+                .coerceIn(0f, snapshot.maxScrollY.toFloat())
+            val progress = (visualRow / snapshot.maxScrollY.toFloat()).coerceIn(0f, 1f)
+            val thumbW = 3.dp.toPx()
+            val thumbX = size.width - thumbW - 3.dp.toPx()
+            val thumbY = trackPad + progress * (trackH - thumbH)
+            drawRoundRect(
+                color = Color(snapshot.defaultFgArgb).copy(alpha = 0.36f * scrollbarAlpha),
+                topLeft = Offset(thumbX, thumbY),
+                size = Size(thumbW, thumbH),
+                cornerRadius = CornerRadius(thumbW / 2f, thumbW / 2f),
+            )
+        }
     }
 }
+
+private const val REMOTE_SCROLL_GAIN: Float = 1.6f
 
 private data class TerminalScrollDelta(
     val delta: Int,
@@ -958,9 +1229,23 @@ internal fun TerminalSnapshot.isSpacerContinuation(cellIndex: Int): Boolean {
     return ((flags[cellIndex].toInt() and 0xFF) and TerminalSnapshot.CELL_FLAG_SPACER) != 0
 }
 
+internal fun TerminalSnapshot.isBufferSpacerContinuation(cellIndex: Int): Boolean {
+    return ((bufferFlags[cellIndex].toInt() and 0xFF) and TerminalSnapshot.CELL_FLAG_SPACER) != 0
+}
+
 internal fun TerminalSnapshot.glyphAt(cellIndex: Int): String {
     val codepoint = codepoints[cellIndex]
     val extras = graphemeExtras[cellIndex]
+    if (extras == null || extras.isEmpty()) return String(Character.toChars(codepoint))
+    val builder = StringBuilder(1 + extras.size)
+    builder.appendCodePoint(codepoint)
+    for (cp in extras) builder.appendCodePoint(cp)
+    return builder.toString()
+}
+
+internal fun TerminalSnapshot.bufferGlyphAt(cellIndex: Int): String {
+    val codepoint = bufferCodepoints[cellIndex]
+    val extras = bufferGraphemeExtras[cellIndex]
     if (extras == null || extras.isEmpty()) return String(Character.toChars(codepoint))
     val builder = StringBuilder(1 + extras.size)
     builder.appendCodePoint(codepoint)
@@ -984,28 +1269,6 @@ private const val PAINT_SYMBOLS: Int = 1
 private const val PAINT_FALLBACK: Int = 2
 private const val PAINT_EMOJI: Int = 3
 
-/**
- * Decide which paint should render a grapheme cluster.
- *
- * Order of preference:
- *  1. If the primary text font can render the cluster, use it (keeps code
- *     glyph metrics intact).
- *  2. Else, if the first codepoint lives in a Nerd Font private-use range
- *     and the symbols paint has the glyph, use the symbols (Nerd Font) paint.
- *  3. Else, use Android's system fallback when it covers the complete glyph.
- *  4. Else, use bundled Noto Sans Symbols 2 as a deterministic symbol fallback.
- *  5. Finally, use the system paint to render its missing-glyph marker.
- *
- * The system emoji paint routes
- *     through Android's NotoColorEmoji + font fallback chain and is the only
- *     paint that can shape emoji ZWJ sequences, regional-indicator flag
- *     pairs, and VS16-promoted color emoji.
- */
-/**
- * Rhubarb: Android has no text-style glyphs for these media symbols. Some draw as empty boxes
- * (Claude Code's ⏵⏵, U+23F5) and others come from the colour emoji font (its ⏺ bullet, U+23FA,
- * would be an orange "record" button), so they always draw as plain look-alikes, as on the Mac.
- */
 private val lookAlikes = mapOf(
     0x23F4 to 0x25C2, 0x23F5 to 0x25B8, 0x23F6 to 0x25B4, 0x23F7 to 0x25BE, // ⏴⏵⏶⏷ → ◂▸▴▾
     0x23F8 to 0x2016, 0x23F9 to 0x25A0, 0x23FA to 0x25CF,                  // ⏸⏹⏺ → ‖■●
@@ -1014,8 +1277,6 @@ private val lookAlikes = mapOf(
 
 private fun displayCodepoint(cp: Int, cache: HashMap<Int, Int>, primary: Paint, fallback: Paint, emoji: Paint): Int {
     if (cp < 0x2000) return cp
-    // Always the look-alike: Paint.hasGlyph counts Android's fallback fonts, so it would report the
-    // colour emoji as a match.
     return lookAlikes[cp] ?: cp
 }
 
@@ -1048,7 +1309,6 @@ private fun pickPaintChoice(
     fallbackPaint: Paint,
     emojiPaint: Paint,
 ): Int {
-    // Fast path for the overwhelmingly common command-output ASCII glyphs.
     if (codepoint in 0x21..0x7E) return PAINT_PRIMARY
 
     return cache.getOrPut(codepoint) {
@@ -1076,11 +1336,6 @@ private fun paintForChoice(
     else -> primaryPaint
 }
 
-/**
- * Private Use Area ranges where Nerd Font glyphs live (devicons, powerline,
- * weather icons, file-type icons, etc.). Everything outside these ranges that
- * the primary font cannot render is treated as an emoji/symbol cluster.
- */
 private fun isNerdFontPrivateUse(cp: Int): Boolean {
     return (cp in 0xE000..0xF8FF) ||
         (cp in 0xF0000..0xFFFFD) ||
@@ -1089,16 +1344,16 @@ private fun isNerdFontPrivateUse(cp: Int): Boolean {
 
 private enum class DragMode {
     None,
+    VerticalScroll,
+    HorizontalPan,
     ClientSelectionDrag,
     AppMouseDrag,
 }
 
-/** Tracks double-tap timing/position without triggering Compose recomposition. */
 private class DoubleTapState {
     var lastTime: Long = 0L
     var lastPos: Offset = Offset.Zero
 }
-
 
 /** Where the scaled terminal grid sits on the canvas; shared by drawing and touch mapping. */
 internal data class FitTransform(val scale: Float, val offsetX: Float, val offsetY: Float)

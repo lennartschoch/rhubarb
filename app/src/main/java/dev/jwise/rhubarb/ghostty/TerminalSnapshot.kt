@@ -31,12 +31,13 @@ data class TerminalSnapshot(
     val cursorStyle: Int = CURSOR_STYLE_BLOCK,
     val defaultBgArgb: Int,
     val defaultFgArgb: Int,
+    /** Viewport cells (length = `cols * rows`). Used for selection, links, paths, and copy. */
     val codepoints: IntArray,
     val fgArgb: IntArray,
     val bgArgb: IntArray,
     val flags: ByteArray,
     /**
-     * Sparse map: cell index -> extra grapheme codepoints (appended after the
+     * Sparse map: viewport cell index -> extra grapheme codepoints (appended after the
      * base codepoint stored in [codepoints]). Present when the corresponding
      * cell has [CELL_FLAG_HAS_GRAPHEME] set.
      */
@@ -58,7 +59,23 @@ data class TerminalSnapshot(
     val appHandlesSelectionDrag: Boolean = false,
     /** False while the user has scrolled back into history (Ghostty renderer). */
     val viewportAtBottom: Boolean = true,
+    /** True when the remote program handles wheel scrolling (alt screen or mouse reporting). */
+    val remoteScroll: Boolean = false,
+    /** Extra cached scrollback rows stored above viewport row 0 in [bufferCodepoints]. */
+    val overscanAbove: Int = 0,
+    /** Extra cached scrollback rows stored below viewport end in [bufferCodepoints]. */
+    val overscanBelow: Int = 0,
+    /** Total scrollback rows above the active area (`viewportScrollY` ranges in `0..maxScrollY`). */
+    val maxScrollY: Int = 0,
+    /** Full cached row buffer (`(overscanAbove + rows + overscanBelow) * cols` cells) for smooth scrolling. */
+    val bufferCodepoints: IntArray = codepoints,
+    val bufferFgArgb: IntArray = fgArgb,
+    val bufferBgArgb: IntArray = bgArgb,
+    val bufferFlags: ByteArray = flags,
+    val bufferGraphemeExtras: Map<Int, IntArray> = graphemeExtras,
 ) {
+    val totalBufferRows: Int get() = overscanAbove + rows + overscanBelow
+
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is TerminalSnapshot) return false
@@ -76,7 +93,16 @@ data class TerminalSnapshot(
             images == other.images &&
             viewportScrollY == other.viewportScrollY &&
             viewportAtBottom == other.viewportAtBottom &&
-            appHandlesSelectionDrag == other.appHandlesSelectionDrag
+            appHandlesSelectionDrag == other.appHandlesSelectionDrag &&
+            remoteScroll == other.remoteScroll &&
+            overscanAbove == other.overscanAbove &&
+            overscanBelow == other.overscanBelow &&
+            maxScrollY == other.maxScrollY &&
+            bufferCodepoints.contentEquals(other.bufferCodepoints) &&
+            bufferFgArgb.contentEquals(other.bufferFgArgb) &&
+            bufferBgArgb.contentEquals(other.bufferBgArgb) &&
+            bufferFlags.contentEquals(other.bufferFlags) &&
+            graphemeExtrasEquals(bufferGraphemeExtras, other.bufferGraphemeExtras)
     }
 
     override fun hashCode(): Int {
@@ -98,6 +124,10 @@ data class TerminalSnapshot(
         result = 31 * result + images.hashCode()
         result = 31 * result + viewportScrollY
         result = 31 * result + appHandlesSelectionDrag.hashCode()
+        result = 31 * result + remoteScroll.hashCode()
+        result = 31 * result + overscanAbove
+        result = 31 * result + overscanBelow
+        result = 31 * result + maxScrollY
         return result
     }
 
@@ -114,8 +144,8 @@ data class TerminalSnapshot(
         const val CURSOR_STYLE_BAR: Int = 1
         const val CURSOR_STYLE_UNDERLINE: Int = 2
         const val CURSOR_STYLE_BLOCK_HOLLOW: Int = 3
-        private const val HEADER_I32_COUNT = 16
-        private const val CELL_SIZE_BYTES = 11
+        internal const val HEADER_I32_COUNT = 20
+        internal const val CELL_SIZE_BYTES = 11
         private const val IMAGE_HEADER_BYTES = 52
 
         private fun graphemeExtrasEquals(
@@ -156,32 +186,31 @@ data class TerminalSnapshot(
             val appHandlesSelectionDrag = wrapped.int == 1
             val cursorStyle = wrapped.int
             val viewportAtBottom = wrapped.int != 0
+            val remoteScroll = wrapped.int != 0
+            val overscanAbove = wrapped.int.coerceAtLeast(0)
+            val overscanBelow = wrapped.int.coerceAtLeast(0)
+            val maxScrollY = wrapped.int.coerceAtLeast(0)
 
-            val cellCount = cols * rows
-            val expectedSize = (HEADER_I32_COUNT * 4) + (cellCount * CELL_SIZE_BYTES)
+            val totalRows = overscanAbove + rows + overscanBelow
+            val totalCellCount = cols * totalRows
+            val expectedSize = (HEADER_I32_COUNT * 4) + (totalCellCount * CELL_SIZE_BYTES)
             require(buffer.capacity() >= expectedSize) {
                 "Snapshot buffer too small: cap=${buffer.capacity()} expected=$expectedSize"
             }
 
-            // Bulk-read all cell bytes in one operation, then parse from the
-            // byte array to avoid thousands of virtual-dispatch ByteBuffer
-            // calls that dominate the parse cost on Android.
-            // Allocate fresh arrays each frame — the old arrays are held by the
-            // previous TerminalSnapshot visible to the UI thread, so reusing
-            // them would cause a data race.
-            val cellDataLen = cellCount * CELL_SIZE_BYTES
+            // Bulk-read all cell bytes in one operation, then parse from the byte array.
+            val cellDataLen = totalCellCount * CELL_SIZE_BYTES
             val cellBytes = ByteArray(cellDataLen)
             wrapped.get(cellBytes, 0, cellDataLen)
 
-            val codepoints = IntArray(cellCount)
-            val fgArgb = IntArray(cellCount)
-            val bgArgb = IntArray(cellCount)
-            val flags = ByteArray(cellCount)
+            val bufferCodepoints = IntArray(totalCellCount)
+            val bufferFgArgb = IntArray(totalCellCount)
+            val bufferBgArgb = IntArray(totalCellCount)
+            val bufferFlags = ByteArray(totalCellCount)
 
             var off = 0
-            for (i in 0 until cellCount) {
-                // codepoint: little-endian i32 from 4 bytes
-                codepoints[i] = (cellBytes[off].toInt() and 0xFF) or
+            for (i in 0 until totalCellCount) {
+                bufferCodepoints[i] = (cellBytes[off].toInt() and 0xFF) or
                     ((cellBytes[off + 1].toInt() and 0xFF) shl 8) or
                     ((cellBytes[off + 2].toInt() and 0xFF) shl 16) or
                     ((cellBytes[off + 3].toInt() and 0xFF) shl 24)
@@ -192,12 +221,12 @@ data class TerminalSnapshot(
                 val bgR = cellBytes[off].toInt() and 0xFF; off++
                 val bgG = cellBytes[off].toInt() and 0xFF; off++
                 val bgB = cellBytes[off].toInt() and 0xFF; off++
-                fgArgb[i] = packArgb(fgR, fgG, fgB)
-                bgArgb[i] = packArgb(bgR, bgG, bgB)
-                flags[i] = cellBytes[off]; off++
+                bufferFgArgb[i] = packArgb(fgR, fgG, fgB)
+                bufferBgArgb[i] = packArgb(bgR, bgG, bgB)
+                bufferFlags[i] = cellBytes[off]; off++
             }
 
-            val graphemeExtras: Map<Int, IntArray> =
+            val bufferGraphemeExtras: Map<Int, IntArray> =
                 if (extrasOffset > 0 && extrasOffset < wrapped.capacity()) {
                     val extras = wrapped.duplicate().order(ByteOrder.LITTLE_ENDIAN)
                     extras.position(extrasOffset)
@@ -214,7 +243,7 @@ data class TerminalSnapshot(
                             }
                             val cellIndex = extras.int
                             val count = extras.int
-                            if (cellIndex !in 0 until cellCount || count < 0 || extras.remaining() < count * 4) {
+                            if (cellIndex !in 0 until totalCellCount || count < 0 || extras.remaining() < count * 4) {
                                 valid = false
                                 break
                             }
@@ -228,7 +257,26 @@ data class TerminalSnapshot(
                     emptyMap()
                 }
 
-            val snapshot = TerminalSnapshot(
+            val vpStart = overscanAbove * cols
+            val vpEnd = vpStart + rows * cols
+            val hasOverscan = overscanAbove > 0 || overscanBelow > 0
+            val codepoints = if (hasOverscan) bufferCodepoints.copyOfRange(vpStart, vpEnd) else bufferCodepoints
+            val fgArgb = if (hasOverscan) bufferFgArgb.copyOfRange(vpStart, vpEnd) else bufferFgArgb
+            val bgArgb = if (hasOverscan) bufferBgArgb.copyOfRange(vpStart, vpEnd) else bufferBgArgb
+            val flags = if (hasOverscan) bufferFlags.copyOfRange(vpStart, vpEnd) else bufferFlags
+            val graphemeExtras = if (hasOverscan && bufferGraphemeExtras.isNotEmpty()) {
+                val mapped = HashMap<Int, IntArray>()
+                for ((k, v) in bufferGraphemeExtras) {
+                    if (k in vpStart until vpEnd) mapped[k - vpStart] = v
+                }
+                mapped
+            } else if (hasOverscan) {
+                emptyMap()
+            } else {
+                bufferGraphemeExtras
+            }
+
+            return TerminalSnapshot(
                 cols = cols,
                 rows = rows,
                 cursorX = cursorX,
@@ -246,9 +294,16 @@ data class TerminalSnapshot(
                 viewportScrollY = viewportScrollY,
                 appHandlesSelectionDrag = appHandlesSelectionDrag,
                 viewportAtBottom = viewportAtBottom,
+                remoteScroll = remoteScroll,
+                overscanAbove = overscanAbove,
+                overscanBelow = overscanBelow,
+                maxScrollY = maxScrollY,
+                bufferCodepoints = bufferCodepoints,
+                bufferFgArgb = bufferFgArgb,
+                bufferBgArgb = bufferBgArgb,
+                bufferFlags = bufferFlags,
+                bufferGraphemeExtras = bufferGraphemeExtras,
             )
-
-            return snapshot
         }
 
         fun parseImages(buffer: ByteBuffer?): List<ImagePlacement> {

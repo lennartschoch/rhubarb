@@ -29,6 +29,8 @@ class GhosttyBridge {
     external fun nativeWriteRemote(handle: Long, data: ByteArray)
     external fun nativeResize(handle: Long, cols: Int, rows: Int, cellW: Int, cellH: Int)
     external fun nativeScroll(handle: Long, delta: Int, x: Float, y: Float)
+    /** Scroll local scrollback viewport by [delta] rows without encoding remote mouse events. */
+    external fun nativeScrollViewport(handle: Long, delta: Int)
     external fun nativeScrollToActive(handle: Long)
     external fun nativeSnapshot(handle: Long): ByteBuffer
     external fun nativePollTitle(handle: Long): String?

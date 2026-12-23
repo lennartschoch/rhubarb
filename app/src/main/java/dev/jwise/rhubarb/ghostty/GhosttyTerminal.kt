@@ -10,16 +10,19 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * One Ghostty terminal fed by Rex's data stream instead of a local PTY.
  *
  * Rex runs the real terminal on the Mac; this is a mirror of it. So bytes Ghostty wants to
  * send back after server output (query replies such as device attributes) are dropped, because
- * the Mac's terminal already answered. Bytes produced by a local gesture (wheel events from
- * [scroll]) are input and are returned to the caller to send to the Mac.
+ * the Mac's terminal already answered.
  *
- * All native calls run on one thread; snapshots for drawing are published at most ~60 times a second.
+ * All native calls run on one thread. Snapshots use leading-edge frame pacing (0ms delay when idle,
+ * coalesced at ~120fps during bursts) and local scrollback commits publish immediately so the
+ * client-side overscan scroll cache stays silky smooth.
  */
 class GhosttyTerminal(private val scope: CoroutineScope) {
     private val bridge = GhosttyBridge()
@@ -32,7 +35,11 @@ class GhosttyTerminal(private val scope: CoroutineScope) {
     private var cellH = 16
     private var colors: Colors? = null
     private var snapshotJob: Job? = null
+    private var lastPublishNs = 0L
     @Volatile private var closed = false
+
+    private val pendingLocalScroll = AtomicInteger(0)
+    private val localScrollScheduled = AtomicBoolean(false)
 
     private val _snapshot = MutableStateFlow<TerminalSnapshot?>(null)
     val snapshot: StateFlow<TerminalSnapshot?> = _snapshot
@@ -47,6 +54,7 @@ class GhosttyTerminal(private val scope: CoroutineScope) {
         handle = bridge.nativeCreate(cols, rows, 32 * 1024 * 1024)
         if (handle == 0L) return
         bridge.nativeResize(handle, cols, rows, cellW, cellH)
+        bridge.nativeSetMouseEncodingSize(handle, cols * cellW, rows * cellH, cellW, cellH, 0, 0, 0, 0)
         colors?.let { bridge.nativeSetDefaultColors(handle, it.fg, it.bg, it.cursor, it.palette) }
     }
 
@@ -58,7 +66,7 @@ class GhosttyTerminal(private val scope: CoroutineScope) {
     /** Start over with an empty screen (a fresh stream follows). */
     fun reset() = run {
         bridge.nativeDestroy(handle); handle = 0L
-        ensure(); publishSoon()
+        ensure(); publishNow()
     }
 
     /**
@@ -72,8 +80,9 @@ class GhosttyTerminal(private val scope: CoroutineScope) {
             if (h == 0L || closed) { if (h != 0L) bridge.nativeDestroy(h); return@withContext false }
             if (handle != 0L) bridge.nativeDestroy(handle)
             handle = h
+            bridge.nativeSetMouseEncodingSize(handle, cols * cellW, rows * cellH, cellW, cellH, 0, 0, 0, 0)
             colors?.let { bridge.nativeSetDefaultColors(handle, it.fg, it.bg, it.cursor, it.palette) }
-            publishSoon()
+            publishNow()
             true
         }
     }
@@ -90,12 +99,47 @@ class GhosttyTerminal(private val scope: CoroutineScope) {
         this.cols = cols.coerceAtLeast(1); this.rows = rows.coerceAtLeast(1)
         cellW = cellWpx.coerceAtLeast(1); cellH = cellHpx.coerceAtLeast(1)
         bridge.nativeResize(handle, this.cols, this.rows, cellW, cellH)
-        publishSoon()
+        bridge.nativeSetMouseEncodingSize(handle, this.cols * cellW, this.rows * cellH, cellW, cellH, 0, 0, 0, 0)
+        publishNow()
+    }
+
+    /** Update pixel cell size for mouse coordinate encoding without forcing a terminal grid resize. */
+    fun updateCellMetrics(cellWpx: Int, cellHpx: Int) = run {
+        cellW = cellWpx.coerceAtLeast(1); cellH = cellHpx.coerceAtLeast(1)
+        bridge.nativeSetMouseEncodingSize(handle, cols * cellW, rows * cellH, cellW, cellH, 0, 0, 0, 0)
     }
 
     fun setColors(c: Colors) {
         colors = c
-        run { bridge.nativeSetDefaultColors(handle, c.fg, c.bg, c.cursor, c.palette); publishSoon() }
+        run { bridge.nativeSetDefaultColors(handle, c.fg, c.bg, c.cursor, c.palette); publishNow() }
+    }
+
+    /**
+     * Fast, coalesced local scrollback viewport commit. Publishes the refreshed overscan snapshot
+     * immediately on [dispatcher] with zero artificial delay so smooth scrolling never stalls.
+     */
+    fun scrollLocal(delta: Int) {
+        if (!available || closed || delta == 0) return
+        pendingLocalScroll.addAndGet(delta)
+        if (!localScrollScheduled.compareAndSet(false, true)) return
+        scope.launch(dispatcher) {
+            while (!closed) {
+                val d = pendingLocalScroll.getAndSet(0)
+                if (d == 0) {
+                    localScrollScheduled.set(false)
+                    if (pendingLocalScroll.get() == 0) break
+                    if (!localScrollScheduled.compareAndSet(false, true)) break
+                    continue
+                }
+                ensure()
+                if (handle == 0L || closed) {
+                    localScrollScheduled.set(false)
+                    break
+                }
+                bridge.nativeScrollViewport(handle, d)
+                publishNow()
+            }
+        }
     }
 
     /**
@@ -111,7 +155,7 @@ class GhosttyTerminal(private val scope: CoroutineScope) {
             bridge.nativeDrainPtyWrites(handle)
             bridge.nativeScroll(handle, delta, x, y)
             val out = bridge.nativeDrainPtyWrites(handle)
-            publishSoon()
+            publishNow()
             out.takeIf { it.isNotEmpty() }
         }
     }
@@ -127,31 +171,54 @@ class GhosttyTerminal(private val scope: CoroutineScope) {
     }
 
     /** Scroll so [m] sits a little below the middle of the grid, visible even when the phone shows only its bottom part. */
-    fun reveal(m: SearchMatch) = run { bridge.nativeScrollToRow(handle, m.startY, rows * 3 / 5); publishSoon() }
+    fun reveal(m: SearchMatch) = run { bridge.nativeScrollToRow(handle, m.startY, rows * 3 / 5); publishNow() }
 
     /** Return to live output (e.g. after typing while scrolled back). */
-    fun scrollToBottom() = run { bridge.nativeScrollToActive(handle); publishSoon() }
+    fun scrollToBottom() {
+        pendingLocalScroll.set(0)
+        run { bridge.nativeScrollToActive(handle); publishNow() }
+    }
 
+    /** Leading-edge throttled publish: 0ms latency when idle, ~120fps coalescing under burst output. */
     private fun publishSoon() {
-        if (snapshotJob?.isActive == true) return
-        snapshotJob = scope.launch(dispatcher) {
-            delay(16)
-            if (handle == 0L || closed) return@launch
-            val raw = bridge.nativeSnapshot(handle)
-            val images = TerminalSnapshot.parseImages(bridge.nativeSnapshotImages(handle))
-            _snapshot.value = TerminalSnapshot.fromByteBuffer(raw, images)
+        val now = System.nanoTime()
+        val elapsedMs = (now - lastPublishNs) / 1_000_000L
+        if (elapsedMs >= MIN_BURST_INTERVAL_MS && snapshotJob?.isActive != true) {
+            publishNow()
+            return
         }
+        if (snapshotJob?.isActive == true) return
+        val waitMs = (MIN_BURST_INTERVAL_MS - elapsedMs).coerceIn(1L, MIN_BURST_INTERVAL_MS)
+        snapshotJob = scope.launch(dispatcher) {
+            delay(waitMs)
+            if (handle == 0L || closed) return@launch
+            publishNow()
+        }
+    }
+
+    private fun publishNow() {
+        if (handle == 0L || closed) return
+        snapshotJob?.cancel()
+        snapshotJob = null
+        val raw = bridge.nativeSnapshot(handle)
+        val images = TerminalSnapshot.parseImages(bridge.nativeSnapshotImages(handle))
+        _snapshot.value = TerminalSnapshot.fromByteBuffer(raw, images)
+        lastPublishNs = System.nanoTime()
     }
 
     fun close() {
         closed = true
+        pendingLocalScroll.set(0)
         scope.launch(dispatcher) {
+            snapshotJob?.cancel()
             if (handle != 0L) bridge.nativeDestroy(handle)
             handle = 0L
         }.invokeOnCompletion { dispatcher.close() }
     }
 
     companion object {
+        private const val MIN_BURST_INTERVAL_MS = 8L
+
         private fun rgb(hex: String): IntArray {
             val v = hex.removePrefix("#").toInt(16)
             return intArrayOf((v shr 16) and 0xFF, (v shr 8) and 0xFF, v and 0xFF)

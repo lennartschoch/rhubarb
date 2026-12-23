@@ -29,13 +29,11 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import dev.jwise.rhubarb.ghostty.GhosttyTerminal
 import dev.jwise.rhubarb.ghostty.TerminalCanvas
-import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.contentOrNull
@@ -54,7 +52,9 @@ fun GhosttyPane(
     fitToWidth: Boolean,
     background: String,
     onTap: () -> Unit,
-    onWheelInput: (ByteArray) -> Unit,
+    onRemoteWheel: (lines: Int, col: Int, row: Int) -> Unit,
+    onCancelRemoteWheel: () -> Unit = {},
+    scrollToBottomTick: Int = 0,
     searchMatches: List<dev.jwise.rhubarb.ghostty.SearchMatch> = emptyList(),
     currentMatch: dev.jwise.rhubarb.ghostty.SearchMatch? = null,
     onCanvasGrid: (IntArray) -> Unit,
@@ -62,7 +62,6 @@ fun GhosttyPane(
     onDownload: ((String) -> Unit)? = null,
 ) {
     val snapshot by ghostty.snapshot.collectAsState()
-    val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var selection by remember { mutableStateOf<TerminalSelection?>(null) }
     var selectedText by remember { mutableStateOf<String?>(null) }
@@ -75,14 +74,16 @@ fun GhosttyPane(
             ContainedLoadingIndicator(Modifier.align(Alignment.Center))
             return@BoxWithConstraints
         }
+        val canPanX = fitToWidth && zoom > 1f
         val width = if (fitToWidth) maxWidth * zoom.coerceAtLeast(1f) else maxWidth
-        Box(Modifier.fillMaxSize().horizontalScroll(rememberScrollState())) {
+        Box(Modifier.fillMaxSize().horizontalScroll(rememberScrollState(), enabled = canPanX)) {
             TerminalCanvas(
                 snapshot = snap,
                 modifier = Modifier.width(width).fillMaxHeight(),
                 fontSizeSp = 13f,
                 fitSnapshotToCanvas = fitToWidth,
                 fitWidth = true,
+                canHorizontalPan = canPanX,
                 clientSelectionOnly = true,
                 selection = selection,
                 onSelectionChange = { selection = it },
@@ -92,10 +93,14 @@ fun GhosttyPane(
                 searchMatches = searchMatches,
                 currentMatch = currentMatch,
                 onTap = onTap,
-                onScroll = { delta, x, y ->
-                    scope.launch { ghostty.scroll(delta, x, y)?.let(onWheelInput) }
+                onLocalScroll = { delta -> ghostty.scrollLocal(delta) },
+                onRemoteWheel = onRemoteWheel,
+                onCancelRemoteWheel = onCancelRemoteWheel,
+                scrollToBottomTick = scrollToBottomTick,
+                onResize = { cols, rows, cw, ch, _, _ ->
+                    ghostty.updateCellMetrics(cw, ch)
+                    onCanvasGrid(intArrayOf(cols, rows, cw, ch))
                 },
-                onResize = { cols, rows, cw, ch, _, _ -> onCanvasGrid(intArrayOf(cols, rows, cw, ch)) },
             )
         }
         link?.let { url -> LinkSheet(url, onDismiss = { link = null }) }

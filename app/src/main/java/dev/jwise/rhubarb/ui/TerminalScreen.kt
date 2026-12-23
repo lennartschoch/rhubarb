@@ -143,24 +143,36 @@ fun TerminalScreen(
         for (op in inputs) try { op() } catch (e: Exception) { status = "input failed: ${e.message}" }
     }
     fun send(s: String) { inputs.trySend { h.write(sessionId, blockId, s) } }
-    // Wheel deltas that arrive while a send is queued are merged into it, so a fast fling
-    // becomes a few larger scrolls instead of a backlog of tiny network calls.
-    val wheelPending = remember { java.util.concurrent.atomic.AtomicInteger(0) }
-    fun wheel(lines: Int, col: Int, row: Int) {
-        if (wheelPending.getAndAdd(lines) != 0) return // a send is already queued; it will carry these lines
+    // Wheel deltas that arrive while a send is in flight are merged into one batch, so a fast
+    // drag or fling over SSH becomes a couple of smooth wheel RPCs instead of a lagged backlog.
+    val wheelCoalescer = remember { dev.jwise.rhubarb.ghostty.RemoteWheelCoalescer() }
+    var scrollToBottomTick by remember { mutableStateOf(0) }
+    fun scheduleWheelDrain() {
         inputs.trySend {
-            val n = wheelPending.getAndSet(0)
-            if (n == 0) return@trySend
-            h.control.call("block.event", buildJsonObject {
-                put("session_id", sessionId); put("block_id", blockId)
-                put("event", buildJsonObject {
-                    put("type", "wheel")
-                    put("payload", buildJsonObject {
-                        put("x", col); put("y", row); put("delta_y", n); put("delta_mode", "line")
+            val batch = wheelCoalescer.takeBatch() ?: return@trySend
+            var failed = false
+            try {
+                h.control.call("block.event", buildJsonObject {
+                    put("session_id", sessionId); put("block_id", blockId)
+                    put("event", buildJsonObject {
+                        put("type", "wheel")
+                        put("payload", buildJsonObject {
+                            put("x", batch.col); put("y", batch.row)
+                            put("delta_y", batch.lines); put("delta_mode", "line")
+                        })
                     })
                 })
-            })
+            } catch (e: Exception) {
+                failed = true
+                wheelCoalescer.cancel()
+                throw e
+            } finally {
+                if (!failed && wheelCoalescer.markBatchDoneAndCheckMore()) scheduleWheelDrain()
+            }
         }
+    }
+    fun wheel(lines: Int, col: Int, row: Int) {
+        wheelCoalescer.enqueue(lines, col, row, ::scheduleWheelDrain)
     }
     fun key(s: String) {
         jumpToLive()
@@ -558,7 +570,11 @@ fun TerminalScreen(
             webView.setBackgroundColor(android.graphics.Color.parseColor("#" + palette.bg))
         } else js("rex.theme($macTheme)")
     }
-    jumpToLiveRef[0] = { if (useGhostty) ghostty.scrollToBottom() else js("rex.scrollToBottom()") }
+    jumpToLiveRef[0] = {
+        wheelCoalescer.cancel()
+        scrollToBottomTick++
+        if (useGhostty) ghostty.scrollToBottom() else js("rex.scrollToBottom()")
+    }
 
     DisposableEffect(blockId) {
         app.visibleBlockId = blockId
@@ -591,6 +607,7 @@ fun TerminalScreen(
         }
         stream.start()
         onDispose {
+            wheelCoalescer.cancel()
             job.cancel(); stream.stop(); ghostty.close()
             if (app.visibleBlockId == blockId) app.visibleBlockId = null
             if (owned) app.scope.launch { release(h, sessionId, blockId) }
@@ -727,7 +744,9 @@ fun TerminalScreen(
                         onTap = { if (finding || !app.settings.tapToType.value.value) Unit else if (compose) runCatching { messageFocus.requestFocus() } else inputView.showKeyboard() },
                         searchMatches = matches,
                         currentMatch = matches.getOrNull(matchIndex),
-                        onWheelInput = { bytes -> send(String(bytes, Charsets.UTF_8)) },
+                        onRemoteWheel = ::wheel,
+                        onCancelRemoteWheel = { wheelCoalescer.cancel() },
+                        scrollToBottomTick = scrollToBottomTick,
                         onCanvasGrid = { canvasGrid = it },
                         onDownload = { p -> downloadPath = p; downloading = true },
                     )
