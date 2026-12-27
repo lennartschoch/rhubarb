@@ -223,6 +223,14 @@ class SshTunnel(
                 throw e
             }
             val s = jsch.getSession(user, endpoint.host, endpoint.port)
+            // Disable Nagle's algorithm so small interactive keystrokes & scroll batches flush immediately
+            // without 40ms TCP delayed-ACK stalls.
+            s.setSocketFactory(object : com.jcraft.jsch.SocketFactory {
+                override fun createSocket(host: String, port: Int): Socket =
+                    Socket(host, port).apply { runCatching { tcpNoDelay = true } }
+                override fun getInputStream(socket: Socket): InputStream = socket.getInputStream()
+                override fun getOutputStream(socket: Socket): OutputStream = socket.getOutputStream()
+            })
             s.setConfig("StrictHostKeyChecking", "yes")
             // Strictly publickey only: never waste MaxAuthTries on password/keyboard-interactive.
             s.setConfig("PreferredAuthentications", "publickey")

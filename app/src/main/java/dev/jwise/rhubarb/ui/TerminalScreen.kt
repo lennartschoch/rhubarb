@@ -145,9 +145,11 @@ fun TerminalScreen(
         for (op in inputs) try { op() } catch (e: Exception) { status = "input failed: ${e.message}" }
     }
     fun send(s: String) { inputs.trySend { h.write(sessionId, blockId, s) } }
-    // Wheel deltas that arrive while a send is in flight are merged into one batch, so a fast
-    // drag or fling over SSH becomes a couple of smooth wheel RPCs instead of a lagged backlog.
+    // Wheel deltas for xterm.js fallback use block.event coalescing; Ghostty encodes exact
+    // N-line SGR/X10/cursor-key bursts via Ghostty's active mode and writes them pipelined to
+    // the PTY (avoiding Rex's 1-click-per-RPC wheel squashing and per-RTT serialization stalls).
     val wheelCoalescer = remember { dev.jwise.rhubarb.ghostty.RemoteWheelCoalescer() }
+    val remoteWheelGen = remember { java.util.concurrent.atomic.AtomicInteger(0) }
     var scrollToBottomTick by remember { mutableStateOf(0) }
     fun scheduleWheelDrain() {
         inputs.trySend {
@@ -173,8 +175,22 @@ fun TerminalScreen(
             }
         }
     }
+    fun cancelRemoteWheel() {
+        remoteWheelGen.incrementAndGet()
+        wheelCoalescer.cancel()
+    }
     fun wheel(lines: Int, col: Int, row: Int) {
-        wheelCoalescer.enqueue(lines, col, row, ::scheduleWheelDrain)
+        if (lines == 0) return
+        if (useGhostty) {
+            val gen = remoteWheelGen.get()
+            scope.launch {
+                val bytes = ghostty.encodeRemoteScrollBytes(lines, col, row) ?: return@launch
+                if (remoteWheelGen.get() != gen) return@launch
+                runCatching { h.write(sessionId, blockId, String(bytes, Charsets.UTF_8)) }
+            }
+        } else {
+            wheelCoalescer.enqueue(lines, col, row, ::scheduleWheelDrain)
+        }
     }
     fun key(s: String) {
         jumpToLive()
@@ -573,7 +589,7 @@ fun TerminalScreen(
         } else js("rex.theme($macTheme)")
     }
     jumpToLiveRef[0] = {
-        wheelCoalescer.cancel()
+        cancelRemoteWheel()
         scrollToBottomTick++
         if (useGhostty) ghostty.scrollToBottom() else js("rex.scrollToBottom()")
     }
@@ -609,7 +625,7 @@ fun TerminalScreen(
         }
         stream.start()
         onDispose {
-            wheelCoalescer.cancel()
+            cancelRemoteWheel()
             job.cancel(); stream.stop(); ghostty.close()
             if (app.visibleBlockId == blockId) app.visibleBlockId = null
             if (owned) app.scope.launch { release(h, sessionId, blockId) }
@@ -747,7 +763,8 @@ fun TerminalScreen(
                         searchMatches = matches,
                         currentMatch = matches.getOrNull(matchIndex),
                         onRemoteWheel = ::wheel,
-                        onCancelRemoteWheel = { wheelCoalescer.cancel() },
+                        onCancelRemoteWheel = ::cancelRemoteWheel,
+                        enableRemotePreWarm = isPi && owned,
                         scrollToBottomTick = scrollToBottomTick,
                         onCanvasGrid = { canvasGrid = it },
                         onDownload = { p -> downloadPath = p; downloading = true },

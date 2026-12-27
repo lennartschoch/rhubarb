@@ -143,6 +143,36 @@ class GhosttyTerminal(private val scope: CoroutineScope) {
     }
 
     /**
+     * Encode remote mouse-wheel / alt-screen scroll escape sequences for [delta] lines at cell
+     * ([col], [row]) using Ghostty's exact active mouse/cursor-key modes without rebuilding or
+     * publishing a snapshot. Returns null when the terminal is in local scrollback mode.
+     *
+     * Encodes 1 unit via `nativeScroll(±1)` and repeats it `|delta|` times in Kotlin so large
+     * bursts never truncate against the 512-byte native stack buffer.
+     */
+    suspend fun encodeRemoteScrollBytes(delta: Int, col: Int, row: Int): ByteArray? {
+        if (!available || closed || delta == 0) return null
+        val count = kotlin.math.abs(delta).coerceAtMost(MAX_REMOTE_WHEEL_BURST)
+        val unitDelta = if (delta < 0) -1 else 1
+        val unit = withContext(dispatcher) {
+            ensure()
+            if (handle == 0L || closed) return@withContext null
+            val px = (col.coerceIn(0, (cols - 1).coerceAtLeast(0)) * cellW + cellW / 2).toFloat()
+            val py = (row.coerceIn(0, (rows - 1).coerceAtLeast(0)) * cellH + cellH / 2).toFloat()
+            bridge.nativeDrainPtyWrites(handle)
+            bridge.nativeScroll(handle, unitDelta, px, py)
+            val out = bridge.nativeDrainPtyWrites(handle)
+            out.takeIf { it.isNotEmpty() }
+        } ?: return null
+        if (count == 1) return unit
+        val repeated = ByteArray(unit.size * count)
+        for (i in 0 until count) {
+            unit.copyInto(repeated, i * unit.size)
+        }
+        return repeated
+    }
+
+    /**
      * Scroll by [delta] lines (negative = back in history) at pixel ([x], [y]). Full-screen and
      * mouse-reporting programs get wheel events, returned here to send to the Mac; otherwise the
      * local scrollback moves and this returns null.
@@ -218,6 +248,7 @@ class GhosttyTerminal(private val scope: CoroutineScope) {
 
     companion object {
         private const val MIN_BURST_INTERVAL_MS = 8L
+        private const val MAX_REMOTE_WHEEL_BURST = 96
 
         private fun rgb(hex: String): IntArray {
             val v = hex.removePrefix("#").toInt(16)

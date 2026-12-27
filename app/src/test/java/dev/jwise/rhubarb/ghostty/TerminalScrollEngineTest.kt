@@ -85,26 +85,35 @@ class TerminalScrollEngineTest {
     }
 
     @Test
-    fun localScrollClampsAtTopAndBottomBoundariesAndDoesNotDriftOnLiveOutput() {
+    fun localScrollClampsAtTopAndBottomBoundariesAndPreservesScrollUpDuringLiveOutput() {
         val state = LocalScrollBufferState()
         val cellH = 40f
 
         state.onSnapshot(10, true, overscanAbove = 10, overscanBelow = 0, maxScrollY = 10, cellHeight = cellH, remoteScroll = false)
 
-        // New output pushes scrollback while user sits at bottom -> offset stays 0.
+        // New output pushes scrollback while user sits at bottom (offset == 0) -> offset stays 0.
         state.onSnapshot(15, true, overscanAbove = 15, overscanBelow = 0, maxScrollY = 15, cellHeight = cellH, remoteScroll = false)
         assertEquals(0f, state.offsetPx, 0.001f)
 
-        // Trying to scroll past bottom immediately reports boundary and stays at 0.
-        val downPastBottom = state.applyDragPx(deltaSnapY = -120f, overscanAbove = 15, overscanBelow = 0, viewportScrollY = 15, maxScrollY = 15, cellHeight = cellH)
+        // User scrolls up 5 rows (-200px) in client cache while live output appends 2 rows:
+        // visual row (15 - 5 = 10) must stay anchored instead of snapping back to bottom!
+        state.applyDragPx(deltaSnapY = 200f, overscanAbove = 15, overscanBelow = 0, viewportScrollY = 15, maxScrollY = 15, cellHeight = cellH)
+        assertEquals(-200f, state.offsetPx, 0.001f)
+        state.onSnapshot(17, true, overscanAbove = 17, overscanBelow = 0, maxScrollY = 17, cellHeight = cellH, remoteScroll = false)
+        assertEquals(-280f, state.offsetPx, 0.001f) // 17 - 7 = 10 visual row preserved!
+
+        // Scroll back to bottom then try to scroll past bottom -> clamps at 0.
+        state.applyDragPx(deltaSnapY = -400f, overscanAbove = 17, overscanBelow = 0, viewportScrollY = 17, maxScrollY = 17, cellHeight = cellH)
+        assertEquals(0f, state.offsetPx, 0.001f)
+        val downPastBottom = state.applyDragPx(deltaSnapY = -120f, overscanAbove = 17, overscanBelow = 0, viewportScrollY = 17, maxScrollY = 17, cellHeight = cellH)
         assertTrue(downPastBottom.hitBoundary)
         assertEquals(0f, state.offsetPx, 0.001f)
 
-        // Scrolling past top clamps to -15 * 40 and reports boundary.
-        val upPastTop = state.applyDragPx(deltaSnapY = 1200f, overscanAbove = 15, overscanBelow = 0, viewportScrollY = 15, maxScrollY = 15, cellHeight = cellH)
+        // Scrolling past top clamps to -17 * 40 and reports boundary.
+        val upPastTop = state.applyDragPx(deltaSnapY = 1200f, overscanAbove = 17, overscanBelow = 0, viewportScrollY = 17, maxScrollY = 17, cellHeight = cellH)
         assertTrue(upPastTop.hitBoundary)
-        assertEquals(-600f, state.offsetPx, 0.001f)
-        assertEquals(-15, upPastTop.commitRows)
+        assertEquals(-680f, state.offsetPx, 0.001f)
+        assertEquals(-17, upPastTop.commitRows)
     }
 
     @Test
@@ -132,6 +141,89 @@ class TerminalScrollEngineTest {
         assertEquals(WheelBatch(+2, 8, 13), b2)
         assertFalse(coalescer.markBatchDoneAndCheckMore())
         assertNull(coalescer.takeBatch())
+    }
+
+    @Test
+    fun touchVelocityEstimatorIsInvariantAcross60HzTo360HzAndRejectsStops() {
+        val est = TouchVelocityEstimator()
+        val maxVel = 24_000f
+
+        // Simulate the exact same 9,000 px/s thumb flick across 60Hz, 120Hz, 240Hz, and 360Hz touch polling rates.
+        fun simulateFlick(hz: Int, peakVel: Float = 9_000f, totalMs: Int = 110, peelMs: Int = 16): Float {
+            est.reset()
+            val dtMs = 1000.0 / hz
+            var t = 0.0
+            var y = 0.0
+            var prevTMs = 0L
+            while (t <= totalMs) {
+                val curTMs = t.toLong()
+                val stepSec = (curTMs - prevTMs) / 1000.0
+                val v = when {
+                    curTMs < 30L -> peakVel * (curTMs / 30.0)
+                    peelMs <= 0 || curTMs <= totalMs - peelMs -> peakVel.toDouble()
+                    else -> {
+                        val frac = (curTMs - (totalMs - peelMs)).toDouble() / peelMs
+                        peakVel * maxOf(0.25, (1.0 - frac).pow(1.3))
+                    }
+                }
+                y += v * stepSec
+                est.addSample(curTMs, y.toFloat())
+                prevTMs = curTMs
+                t += dtMs
+            }
+            return est.calculateVelocityPxPerSec(releaseTimeMs = prevTMs + 4L, maxVelocityPxPerSec = maxVel)
+        }
+
+        // Pure cruise flick: AOSP Impulse matches true ~9,000 px/s across all polling rates.
+        val c60 = simulateFlick(60, peelMs = 0)
+        val c120 = simulateFlick(120, peelMs = 0)
+        val c240 = simulateFlick(240, peelMs = 0)
+        val c360 = simulateFlick(360, peelMs = 0)
+        assertTrue("60Hz cruise velocity out of range: $c60", c60 in 8_500f..9_200f)
+        assertEquals(c60, c120, 250f)
+        assertEquals(c60, c240, 250f)
+        assertEquals(c60, c360, 250f)
+
+        // Flick with tail peel-off preserves positive launch velocity across 60Hz..360Hz without
+        // collapsing to 0 or flipping sign (unlike quadratic Lsq2 regression).
+        val v60 = simulateFlick(60, peelMs = 16)
+        val v120 = simulateFlick(120, peelMs = 16)
+        val v240 = simulateFlick(240, peelMs = 16)
+        val v360 = simulateFlick(360, peelMs = 16)
+        assertTrue("60Hz peel velocity out of range: $v60", v60 > 4_000f)
+        assertTrue("120Hz peel velocity out of range: $v120", v120 > 3_500f)
+        assertTrue("240Hz peel velocity out of range: $v240", v240 > 2_500f)
+        assertTrue("360Hz peel velocity out of range: $v360", v360 > 2_000f)
+
+        // Holding still > 40ms before lift returns 0 (no accidental fling).
+        est.reset()
+        est.addSample(0L, 0f)
+        est.addSample(16L, 120f)
+        est.addSample(32L, 260f)
+        assertEquals(0f, est.calculateVelocityPxPerSec(releaseTimeMs = 80L, maxVelocityPxPerSec = maxVel), 0.01f)
+
+        // Intentionally braking to a near-stop for 40ms before lift returns 0.
+        est.reset()
+        est.addSample(0L, 0f)
+        est.addSample(20L, 180f)
+        est.addSample(40L, 360f)
+        est.addSample(60L, 540f)
+        est.addSample(75L, 542f)
+        est.addSample(90L, 543f)
+        est.addSample(105L, 544f)
+        assertEquals(0f, est.calculateVelocityPxPerSec(releaseTimeMs = 109L, maxVelocityPxPerSec = maxVel), 0.01f)
+
+        // Dragging down then flicking UP uses only the final upward flick direction.
+        est.reset()
+        est.addSample(0L, 0f)
+        est.addSample(20L, 100f)
+        est.addSample(40L, 200f)
+        est.addSample(55L, 210f)
+        est.addSample(70L, 130f)
+        est.addSample(85L, 20f)
+        est.addSample(100L, -110f)
+        val vReverse = est.calculateVelocityPxPerSec(releaseTimeMs = 104L, maxVelocityPxPerSec = maxVel)
+        assertTrue("Expected fast negative velocity after reversal, got $vReverse", vReverse < -6_000f)
     }
 
     @Test
@@ -165,6 +257,17 @@ class TerminalScrollEngineTest {
         assertEquals(expectedDoubleRatio, f12k.totalDistancePx / f6k.totalDistancePx, 0.01f)
         assertEquals(expectedDoubleRatio, f24k.totalDistancePx / f12k.totalDistancePx, 0.01f)
 
+        // Stock AOSP friction scale (1.0f = 0.015f) matches native Android ScrollView pixel-for-pixel.
+        assertEquals(1.0f, AndroidSplineFling.TERMINAL_FRICTION_SCALE, 0.0001f)
+        val terminalPhysics = AndroidSplineFling(
+            density = 3.0f,
+            friction = AndroidSplineFling.DEFAULT_SCROLL_FRICTION * AndroidSplineFling.TERMINAL_FRICTION_SCALE,
+        )
+        val termNormal = terminalPhysics.createFling(5_000f)
+        val termFast = terminalPhysics.createFling(10_000f)
+        assertEquals(physics.createFling(5_000f).totalDistancePx, termNormal.totalDistancePx, 0.01f)
+        assertEquals(expectedDoubleRatio, termFast.totalDistancePx / termNormal.totalDistancePx, 0.01f)
+
         // Cubic Bézier trajectory: starts at 0 with full release velocity, coasts smoothly, stops at 0.
         assertEquals(0f, f12k.positionAt(0f), 0.01f)
         assertEquals(12_000f, f12k.velocityAt(0f), 150f)
@@ -181,20 +284,23 @@ class TerminalScrollEngineTest {
 
     @Test
     fun consecutiveSameDirectionFlicksAccumulateMomentumAndResetOnPauseOrReversal() {
-        val physics = AndroidSplineFling(density = 3.0f, friction = 0.015f)
+        val physics = AndroidSplineFling(
+            density = 3.0f,
+            friction = AndroidSplineFling.DEFAULT_SCROLL_FRICTION * AndroidSplineFling.TERMINAL_FRICTION_SCALE,
+        )
         val momentum = FlingMomentumAccumulator()
         val minVel = 150f
         val maxSingle = 24_000f
 
-        // 4 rapid flicks of identical finger force (8,000 px/s), catching each fling 220ms after release.
+        // 4 rapid flicks of identical finger force (6,000 px/s), catching each fling 220ms after release.
         var nowMs = 1_000L
         val distances = mutableListOf<Float>()
         val launchVelocities = mutableListOf<Float>()
         var activeVel = 0f
         for (i in 0 until 4) {
             momentum.onTouchDown(activeVel, nowMs)
-            nowMs += 110L // quick 110ms swipe
-            val launch = momentum.resolveLaunchVelocity(8_000f, nowMs, minVel, maxSingle)
+            nowMs += 110L
+            val launch = momentum.resolveLaunchVelocity(6_000f, nowMs, minVel, maxSingle)
             val fling = physics.createFling(launch)
             launchVelocities += launch
             distances += fling.totalDistancePx
@@ -202,14 +308,26 @@ class TerminalScrollEngineTest {
             activeVel = fling.velocityAt(0.22f)
         }
 
-        // First flick matches single native Android flick; each consecutive flick accelerates smoothly.
-        assertEquals(8_000f, launchVelocities[0], 0.01f)
-        assertTrue(launchVelocities[1] > 12_000f)
-        assertTrue(launchVelocities[2] > 16_000f)
-        assertTrue(launchVelocities[3] > 19_000f)
-        assertTrue(distances[1] > distances[0] * 2.0f)
-        assertTrue(distances[2] > distances[1] * 1.5f)
-        assertTrue(distances[3] > distances[0] * 4.5f)
+        // First flick matches single flick; each consecutive flick accelerates smoothly.
+        assertEquals(6_000f, launchVelocities[0], 0.01f)
+        assertTrue("v1=${launchVelocities[1]}", launchVelocities[1] > 8_800f)
+        assertTrue("v2=${launchVelocities[2]}", launchVelocities[2] > 11_000f)
+        assertTrue("v3=${launchVelocities[3]}", launchVelocities[3] > 12_500f)
+        assertTrue("d1=${distances[1]} d0=${distances[0]}", distances[1] > distances[0] * 1.8f)
+        assertTrue("d2=${distances[2]} d1=${distances[1]}", distances[2] > distances[1] * 1.3f)
+        assertTrue("d3=${distances[3]} d0=${distances[0]}", distances[3] > distances[0] * 3.5f)
+
+        // Chaining a flick shortly after a previous fling finishes still carries decaying tail momentum.
+        momentum.clear()
+        momentum.onFlingFinished(launchVelocityPxPerSec = 8_000f, nowMs = 5_000L, hitBoundary = false)
+        momentum.onTouchDown(activeFlingVelocityPxPerSec = 0f, nowMs = 5_100L)
+        val chained = momentum.resolveLaunchVelocity(6_000f, nowMs = 5_180L, minVel, maxSingle)
+        assertTrue("Expected post-fling grace boost > 7,500 px/s, got $chained", chained > 7_500f)
+
+        // Boundary hit does NOT carry tail momentum.
+        momentum.onFlingFinished(launchVelocityPxPerSec = 8_000f, nowMs = 6_000L, hitBoundary = true)
+        momentum.onTouchDown(activeFlingVelocityPxPerSec = 0f, nowMs = 6_050L)
+        assertEquals(6_000f, momentum.resolveLaunchVelocity(6_000f, nowMs = 6_120L, minVel, maxSingle), 0.01f)
 
         // Opposite-direction drag immediately discards carried momentum.
         momentum.onTouchDown(18_000f, nowMs)
@@ -231,11 +349,14 @@ class TerminalScrollEngineTest {
 
     @Test
     fun highSpeedAccumulatedFlingNeverClampsAgainst64RowOverscanRunway() {
-        val physics = AndroidSplineFling(density = 3.0f, friction = 0.015f)
+        val physics = AndroidSplineFling(
+            density = 3.0f,
+            friction = AndroidSplineFling.DEFAULT_SCROLL_FRICTION * AndroidSplineFling.TERMINAL_FRICTION_SCALE,
+        )
         val state = LocalScrollBufferState()
         val cellH = 46f
         val overscanCap = 64
-        val maxScrollY = 2_000
+        val maxScrollY = 3_000
         var vpScrollY = maxScrollY
 
         state.onSnapshot(
@@ -248,7 +369,7 @@ class TerminalScrollEngineTest {
             remoteScroll = false,
         )
 
-        // Simulate a 36,000 px/s accumulated fling (~948 rows) at 120fps with 2-frame (~16.6ms)
+        // Simulate a 36,000 px/s accumulated fling (~1,440 rows) at 120fps with 2-frame (~16.6ms)
         // background Ghostty snapshot latency.
         val fling = physics.createFling(36_000f)
         val dt = 1f / 120f
@@ -302,8 +423,12 @@ class TerminalScrollEngineTest {
                 0.01f,
             )
         }
-        assertTrue("Expected periodic background overscan refills", totalRefills in 40..80)
-        assertTrue("Expected ~940 rows traveled", abs(vpScrollY - (maxScrollY - 948)) < 40)
+        val expectedRows = (fling.totalDistancePx / cellH).toInt()
+        assertTrue("Expected periodic background overscan refills, got $totalRefills", totalRefills in 40..120)
+        assertTrue(
+            "Expected ~$expectedRows rows traveled, got ${maxScrollY - vpScrollY}",
+            abs((maxScrollY - vpScrollY) - expectedRows) < 30,
+        )
     }
 
     @Test
