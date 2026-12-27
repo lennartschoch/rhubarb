@@ -55,7 +55,13 @@ fun GhosttyPane(
     onRemoteWheel: (lines: Int, col: Int, row: Int) -> Unit,
     onCancelRemoteWheel: () -> Unit = {},
     enableRemotePreWarm: Boolean = false,
+    programName: String? = null,
     scrollToBottomTick: Int = 0,
+    remoteJumpResetTick: Int = 0,
+    remoteReanchorBottomTick: Int = 0,
+    onScrolledBackChange: (Boolean) -> Unit = {},
+    onRemoteScrollStatus: (dev.jwise.rhubarb.ghostty.RemoteScrollStatus) -> Unit = {},
+    onUserTouchDown: () -> Unit = {},
     searchMatches: List<dev.jwise.rhubarb.ghostty.SearchMatch> = emptyList(),
     currentMatch: dev.jwise.rhubarb.ghostty.SearchMatch? = null,
     onCanvasGrid: (IntArray) -> Unit,
@@ -98,7 +104,13 @@ fun GhosttyPane(
                 onRemoteWheel = onRemoteWheel,
                 onCancelRemoteWheel = onCancelRemoteWheel,
                 enableRemotePreWarm = enableRemotePreWarm,
+                programName = programName,
                 scrollToBottomTick = scrollToBottomTick,
+                remoteJumpResetTick = remoteJumpResetTick,
+                remoteReanchorBottomTick = remoteReanchorBottomTick,
+                onScrolledBackChange = onScrolledBackChange,
+                onRemoteScrollStatus = onRemoteScrollStatus,
+                onUserTouchDown = onUserTouchDown,
                 onResize = { cols, rows, cw, ch, _, _ ->
                     ghostty.updateCellMetrics(cw, ch)
                     onCanvasGrid(intArrayOf(cols, rows, cw, ch))

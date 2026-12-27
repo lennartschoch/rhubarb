@@ -85,6 +85,38 @@ class TerminalScrollEngineTest {
     }
 
     @Test
+    fun localScrollReportsScrolledBackImmediatelyWithinOverscanAndHidesAtBottom() {
+        val state = LocalScrollBufferState()
+        val cellH = 40f
+
+        // Empty scrollback -> never scrolled back.
+        state.onSnapshot(0, true, 0, 0, maxScrollY = 0, cellHeight = cellH, remoteScroll = false)
+        assertFalse(state.isScrolledBack(0, true, 0, cellH))
+
+        // At bottom of 200-line scrollback -> false.
+        state.onSnapshot(200, true, overscanAbove = 64, overscanBelow = 0, maxScrollY = 200, cellHeight = cellH, remoteScroll = false)
+        assertFalse(state.isScrolledBack(200, true, 200, cellH))
+
+        // Micro-jitter (< 0.5 rows) stays false.
+        state.applyDragPx(deltaSnapY = 12f, overscanAbove = 64, overscanBelow = 0, viewportScrollY = 200, maxScrollY = 200, cellHeight = cellH)
+        assertFalse(state.isScrolledBack(200, true, 200, cellH))
+
+        // Dragging 2 rows up inside overscan (no commit yet, viewportAtBottom still true) reports scrolled back immediately!
+        state.applyDragPx(deltaSnapY = 68f, overscanAbove = 64, overscanBelow = 0, viewportScrollY = 200, maxScrollY = 200, cellHeight = cellH)
+        assertTrue(state.isScrolledBack(200, true, 200, cellH))
+
+        // Dragging back down to bottom inside overscan hides immediately.
+        state.applyDragPx(deltaSnapY = -100f, overscanAbove = 64, overscanBelow = 0, viewportScrollY = 200, maxScrollY = 200, cellHeight = cellH)
+        assertFalse(state.isScrolledBack(200, true, 200, cellH))
+
+        // Settled scrolled back -> true; dragging all the way to bottom inside overscan -> false immediately.
+        state.onSnapshot(190, false, overscanAbove = 64, overscanBelow = 10, maxScrollY = 200, cellHeight = cellH, remoteScroll = false)
+        assertTrue(state.isScrolledBack(190, false, 200, cellH))
+        state.applyDragPx(deltaSnapY = -400f, overscanAbove = 64, overscanBelow = 10, viewportScrollY = 190, maxScrollY = 200, cellHeight = cellH)
+        assertFalse(state.isScrolledBack(190, false, 200, cellH))
+    }
+
+    @Test
     fun localScrollClampsAtTopAndBottomBoundariesAndPreservesScrollUpDuringLiveOutput() {
         val state = LocalScrollBufferState()
         val cellH = 40f

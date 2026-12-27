@@ -97,8 +97,20 @@ fun TerminalCanvas(
     onCancelRemoteWheel: () -> Unit = {},
     // Rhubarb: when true (e.g. owned Pi pane), silently pre-warm ~48 rows above bottom viewport.
     enableRemotePreWarm: Boolean = false,
-    // Rhubarb: incremented by caller when jumping to bottom to cancel active flings immediately.
+    // Rhubarb: running program name (e.g. "Pi", "Antigravity") for remote scroll-back indicator detection.
+    programName: String? = null,
+    // Rhubarb: incremented by caller when jumping to bottom / typing to cancel active flings immediately.
     scrollToBottomTick: Int = 0,
+    // Rhubarb: incremented when starting a remote jump-to-bottom (drops stale pre-jump tape & prevRows).
+    remoteJumpResetTick: Int = 0,
+    // Rhubarb: incremented after a remote jump-to-bottom completes to cleanly re-anchor row 0 as bottom.
+    remoteReanchorBottomTick: Int = 0,
+    // Rhubarb: edge-triggered notification when local or remote scroll-back state flips (0 recompositions during scroll).
+    onScrolledBackChange: (Boolean) -> Unit = {},
+    // Rhubarb: writes latest remote scroll status into caller's non-Compose holder (0 recompositions during scroll).
+    onRemoteScrollStatus: (RemoteScrollStatus) -> Unit = {},
+    // Rhubarb: invoked on finger touch-down so caller can cancel any in-flight remote jump-to-bottom.
+    onUserTouchDown: () -> Unit = {},
     minFontSizeSp: Float = 1f,
     maxFontSizeSp: Float = Float.MAX_VALUE,
     onFontSizeChange: (sizeSp: Float) -> Unit = {},
@@ -243,6 +255,49 @@ fun TerminalCanvas(
         }
     }
 
+    val currentSplineFling = rememberUpdatedState(splineFling)
+    val currentEnableRemotePreWarm = rememberUpdatedState(enableRemotePreWarm)
+    val currentProgramName = rememberUpdatedState(programName)
+    val currentSnapshot = rememberUpdatedState(snapshot)
+    val currentCellHeight = rememberUpdatedState(cellHeight)
+    val currentOnScrolledBackChange = rememberUpdatedState(onScrolledBackChange)
+    val currentOnRemoteScrollStatus = rememberUpdatedState(onRemoteScrollStatus)
+    val currentOnUserTouchDown = rememberUpdatedState(onUserTouchDown)
+    val lastReportedScrolledBack = remember { booleanArrayOf(false) }
+
+    fun computeScrolledBack(snap: TerminalSnapshot, ch: Float, prog: String?): Boolean {
+        return if (snap.remoteScroll && snap.viewportAtBottom && localScrollState.offsetPx == 0f) {
+            if (remoteScrollState.isPreWarming) {
+                false
+            } else {
+                remoteScrollState.isScrolledBack(ch) ||
+                    findRemoteScrollIndicator(
+                        snapshot = snap,
+                        programName = prog,
+                        scrollBottomRow = if (remoteScrollState.scrollRegionDetected) remoteScrollState.scrollBottomRow else null,
+                    ) != null
+            }
+        } else {
+            localScrollState.isScrolledBack(
+                viewportScrollY = snap.viewportScrollY,
+                viewportAtBottom = snap.viewportAtBottom,
+                maxScrollY = snap.maxScrollY,
+                cellHeight = ch,
+            )
+        }
+    }
+
+    fun syncScrollIndicators(snap: TerminalSnapshot, ch: Float) {
+        if (snap.remoteScroll) {
+            currentOnRemoteScrollStatus.value(remoteScrollState.status(ch))
+        }
+        val scrolled = computeScrolledBack(snap, ch, currentProgramName.value)
+        if (scrolled != lastReportedScrolledBack[0]) {
+            lastReportedScrolledBack[0] = scrolled
+            currentOnScrolledBackChange.value(scrolled)
+        }
+    }
+
     // Reconcile snapshot overscan rebase & remote row-tape stitching synchronously BEFORE Canvas draws.
     val lastReconciledRef = remember { arrayOf<TerminalSnapshot?>(null) }
     if (lastReconciledRef[0] !== snapshot) {
@@ -265,6 +320,16 @@ fun TerminalCanvas(
         remoteVisualOffsetPxState.floatValue = remoteScrollState.visualOffsetPx
     }
 
+    val snapshotScrolledBack = computeScrolledBack(snapshot, cellHeight, programName)
+    val snapshotRemoteStatus = if (snapshot.remoteScroll) remoteScrollState.status(cellHeight) else RemoteScrollStatus()
+    androidx.compose.runtime.SideEffect {
+        currentOnRemoteScrollStatus.value(snapshotRemoteStatus)
+        if (snapshotScrolledBack != lastReportedScrolledBack[0]) {
+            lastReportedScrolledBack[0] = snapshotScrolledBack
+            currentOnScrolledBackChange.value(snapshotScrolledBack)
+        }
+    }
+
     LaunchedEffect(scrollToBottomTick) {
         if (scrollToBottomTick > 0) {
             activeFlingJobRef[0]?.cancel()
@@ -276,7 +341,34 @@ fun TerminalCanvas(
             remoteVisualOffsetPxState.floatValue = remoteScrollState.visualOffsetPx
             remoteRenderTick.intValue++
             remotePumpTick.intValue++
+            syncScrollIndicators(currentSnapshot.value, currentCellHeight.value)
             scheduleScrollbarHide()
+        }
+    }
+
+    LaunchedEffect(remoteJumpResetTick) {
+        if (remoteJumpResetTick > 0) {
+            activeFlingJobRef[0]?.cancel()
+            activeFlingJobRef[0] = null
+            activeFlingVelocityRef[0] = 0f
+            localScrollState.reset()
+            visualOffsetPxState.floatValue = 0f
+            remoteScrollState.prepareForJumpToBottom(confirmAtBottom = false)
+            remoteVisualOffsetPxState.floatValue = 0f
+            remoteRenderTick.intValue++
+            remotePumpTick.intValue++
+            syncScrollIndicators(currentSnapshot.value, currentCellHeight.value)
+            scheduleScrollbarHide()
+        }
+    }
+
+    LaunchedEffect(remoteReanchorBottomTick) {
+        if (remoteReanchorBottomTick > 0) {
+            remoteScrollState.prepareForJumpToBottom(confirmAtBottom = true, snapshot = currentSnapshot.value)
+            remoteVisualOffsetPxState.floatValue = 0f
+            remoteRenderTick.intValue++
+            remotePumpTick.intValue++
+            syncScrollIndicators(currentSnapshot.value, currentCellHeight.value)
         }
     }
 
@@ -290,11 +382,7 @@ fun TerminalCanvas(
         }
     }
 
-    val currentSplineFling = rememberUpdatedState(splineFling)
-    val currentEnableRemotePreWarm = rememberUpdatedState(enableRemotePreWarm)
-
     val currentOnSelectionChanged = rememberUpdatedState(onSelectionChanged)
-    val currentSnapshot = rememberUpdatedState(snapshot)
     val currentSelectionState = rememberUpdatedState(selection)
     val currentOnSelectionChange = rememberUpdatedState(onSelectionChange)
     val currentOnTap = rememberUpdatedState(onTap)
@@ -309,7 +397,6 @@ fun TerminalCanvas(
     val currentMinFontSizeSp = rememberUpdatedState(minFontSizeSp)
     val currentMaxFontSizeSp = rememberUpdatedState(maxFontSizeSp)
     val currentCellWidth = rememberUpdatedState(cellWidth)
-    val currentCellHeight = rememberUpdatedState(cellHeight)
     val currentFitSnapshotToCanvas = rememberUpdatedState(fitSnapshotToCanvas)
     val currentFitWidth = rememberUpdatedState(fitWidth)
     val currentCanHorizontalPan = rememberUpdatedState(canHorizontalPan)
@@ -347,6 +434,7 @@ fun TerminalCanvas(
                 remoteVisualOffsetPxState.floatValue = remoteScrollState.visualOffsetPx
                 remoteRenderTick.intValue++
             }
+            syncScrollIndicators(s, ch)
             if (cmd != null) {
                 currentOnRemoteWheel.value?.invoke(cmd.wheelEvents, cmd.col, cmd.row)
             }
@@ -487,13 +575,15 @@ fun TerminalCanvas(
                             val commit = localScrollState.settle(ch)
                             val s = currentSnapshot.value
                             visualOffsetPxState.floatValue = localScrollState.renderOffsetPx(s.overscanAbove, s.overscanBelow, ch)
+                            syncScrollIndicators(s, ch)
                             if (commit != 0) {
                                 currentOnLocalScroll.value?.invoke(commit)
                                     ?: currentOnScroll.value(commit, 0f, 0f)
                             }
                         }
 
-                        // Touching down while a fling is running halts scrolling immediately under the finger.
+                        // Touching down while a fling or remote jump-to-bottom is running halts it immediately.
+                        currentOnUserTouchDown.value()
                         val caughtFling = activeFlingJobRef[0]?.isActive == true
                         activeFlingJobRef[0]?.cancel()
                         activeFlingJobRef[0] = null
@@ -556,6 +646,7 @@ fun TerminalCanvas(
                                     predictedTargetOffsetPx = predictedTargetOffsetPx ?: remoteScrollState.visualOffsetPx,
                                     enablePreWarm = false,
                                 )
+                                syncScrollIndicators(s, ch)
                                 if (cmd != null) {
                                     currentOnRemoteWheel.value?.invoke(cmd.wheelEvents, cmd.col, cmd.row)
                                         ?: currentOnScroll.value(cmd.wheelEvents, snapPos.x, snapPos.y)
@@ -575,6 +666,7 @@ fun TerminalCanvas(
                                 s.overscanBelow,
                                 ch,
                             )
+                            syncScrollIndicators(s, ch)
                             if (s.maxScrollY > 0) showScrollbarIfNeeded()
                             if (step.commitRows != 0) {
                                 currentOnLocalScroll.value?.invoke(step.commitRows)
@@ -585,11 +677,13 @@ fun TerminalCanvas(
 
                         fun finishRemoteInteraction() {
                             val s = currentSnapshot.value
+                            val ch = currentCellHeight.value
                             if (isRemoteMode(s)) {
-                                remoteScrollState.onInteractionFinished(currentCellHeight.value)
+                                remoteScrollState.onInteractionFinished(ch)
                                 remoteVisualOffsetPxState.floatValue = remoteScrollState.visualOffsetPx
                                 remoteRenderTick.intValue++
                                 remotePumpTick.intValue++
+                                syncScrollIndicators(s, ch)
                             }
                         }
 
@@ -755,6 +849,7 @@ fun TerminalCanvas(
                                                                         snap.overscanBelow,
                                                                         ch,
                                                                     )
+                                                                    syncScrollIndicators(snap, ch)
                                                                     if (snap.maxScrollY > 0) showScrollbarIfNeeded()
                                                                     if (step.commitRows != 0) {
                                                                         currentOnLocalScroll.value?.invoke(step.commitRows)

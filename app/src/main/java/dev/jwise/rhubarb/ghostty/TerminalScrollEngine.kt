@@ -51,6 +51,19 @@ internal class LocalScrollBufferState {
         settleSnapPending = false
     }
 
+    /** True when the client visual viewport is scrolled above the bottom of local scrollback. */
+    fun isScrolledBack(
+        viewportScrollY: Int,
+        viewportAtBottom: Boolean,
+        maxScrollY: Int,
+        cellHeight: Float,
+    ): Boolean {
+        if (maxScrollY <= 0) return false
+        if (cellHeight <= 0f) return !viewportAtBottom
+        val visualRow = viewportScrollY + offsetPx / cellHeight
+        return visualRow < maxScrollY - 0.5f
+    }
+
     /** Pixel offset clamped to the rows actually materialized in the current snapshot's overscan buffer. */
     fun renderOffsetPx(overscanAbove: Int, overscanBelow: Int, cellHeight: Float): Float {
         if (cellHeight <= 0f) return 0f

@@ -356,4 +356,183 @@ class RemoteScrollEngineTest {
         assertNull("Aborted pre-warm timer must not poison topBoundaryRow", state.topBoundaryRow)
         assertEquals(-520f, state.visualOffsetPx, 0.01f)
     }
+
+    @Test
+    fun remoteScrolledBackIgnoresPreWarmAndNonScrollableScreensAndTracksJumpToBottom() {
+        val tui = FakePiTui(docSize = 300, bodyRows = 24)
+        val state = RemoteScrollViewportState()
+        val cellH = 40f
+        var now = 1000L
+
+        state.onSnapshot(tui.renderSnapshot(), cellH, nowMs = now)
+        assertFalse(state.isScrolledBack(cellH))
+
+        // During silent upfront pre-warm, isScrolledBack MUST remain false on every step!
+        now += RemoteScrollViewportState.PREWARM_QUIET_MS + 10L
+        var steps = 0
+        while (state.preWarmPhase != RemoteScrollViewportState.PreWarmPhase.Done && steps++ < 15) {
+            val cmd = state.pollRemoteCommand(cellH, nowMs = now, enablePreWarm = true)
+            assertFalse("Pre-warm must never trigger scrolled-back button", state.isScrolledBack(cellH))
+            if (cmd != null) {
+                val prevTop = tui.topLine
+                tui.scroll(cmd.wheelEvents)
+                now += 50L
+                if (tui.topLine != prevTop) {
+                    state.onSnapshot(tui.renderSnapshot(), cellH, nowMs = now)
+                }
+            } else {
+                now += 25L
+            }
+            assertFalse("Pre-warm snapshot must never trigger scrolled-back button", state.isScrolledBack(cellH))
+        }
+        assertEquals(RemoteScrollViewportState.PreWarmPhase.Done, state.preWarmPhase)
+        assertFalse(state.isScrolledBack(cellH))
+
+        // Dragging up 2 rows into pre-warmed cache shows jump-to-bottom IMMEDIATELY (0ms)!
+        state.onTouchDown(cellH)
+        state.applyDragPx(deltaSnapY = 80f, cellHeight = cellH)
+        assertTrue(state.isScrolledBack(cellH))
+        assertEquals(0, state.status(cellH).remoteRowsAboveBottom)
+
+        // Dragging back down to bottom hides it immediately.
+        state.applyDragPx(deltaSnapY = -80f, cellHeight = cellH)
+        assertFalse(state.isScrolledBack(cellH))
+
+        // Dragging far up shifts remote viewport and reports remoteRowsAboveBottom > 0.
+        state.applyDragPx(deltaSnapY = 2000f, cellHeight = cellH)
+        val cmd = state.pollRemoteCommand(cellH, nowMs = now + 100L)
+        assertNotNull(cmd)
+        tui.scroll(cmd!!.wheelEvents)
+        state.onSnapshot(tui.renderSnapshot(), cellH, nowMs = now + 150L)
+        assertTrue(state.isScrolledBack(cellH))
+        assertTrue(state.status(cellH).remoteRowsAboveBottom > 0)
+
+        // prepareForJumpToBottom clears scrolled-back state cleanly and re-anchors bottom frame at row 0.
+        state.prepareForJumpToBottom(confirmAtBottom = false)
+        assertFalse(state.isScrolledBack(cellH))
+        tui.topLine = tui.maxTop
+        val bottomSnap = tui.renderSnapshot()
+        state.onSnapshot(bottomSnap, cellH, nowMs = now + 220L)
+        state.prepareForJumpToBottom(confirmAtBottom = true, snapshot = bottomSnap)
+        assertFalse(state.isScrolledBack(cellH))
+        assertEquals(0, state.remoteViewportRow)
+        assertEquals(0, state.bottomBoundaryRow)
+
+        // Non-scrollable empty TUI (docSize == bodyRows) MUST NOT flash scrolled-back on speculative drag!
+        val nonScrollableTui = FakePiTui(docSize = 24, bodyRows = 24)
+        val emptyState = RemoteScrollViewportState()
+        emptyState.onSnapshot(nonScrollableTui.renderSnapshot(), cellH, nowMs = 5000L)
+        emptyState.onTouchDown(cellH)
+        emptyState.applyDragPx(deltaSnapY = 200f, cellHeight = cellH)
+        assertFalse("Speculative drag on non-scrollable screen must not flash button", emptyState.isScrolledBack(cellH))
+    }
+
+    @Test
+    fun detectsPiAndAntigravityRemoteScrollIndicatorsWithoutFalsePositives() {
+        val defaultBg = 0xFF10120F.toInt()
+        val defaultFg = 0xFFE6E6E1.toInt()
+        val pillBg = 0xFF2B3A4A.toInt()
+        val blueFg = 0xFF5599FF.toInt()
+
+        fun styledSnapshot(
+            lines: List<String>,
+            cols: Int,
+            remoteScroll: Boolean = true,
+            styleFn: (row: Int, col: Int, ch: Char, fgs: IntArray, bgs: IntArray, idx: Int) -> Unit = { _, _, _, _, _, _ -> },
+        ): TerminalSnapshot {
+            val rows = lines.size
+            val total = cols * rows
+            val cps = IntArray(total) { 32 }
+            val fgs = IntArray(total) { defaultFg }
+            val bgs = IntArray(total) { defaultBg }
+            val flgs = ByteArray(total)
+            for (r in 0 until rows) {
+                val s = lines[r]
+                for (c in 0 until minOf(s.length, cols)) {
+                    val idx = r * cols + c
+                    cps[idx] = s[c].code
+                    styleFn(r, c, s[c], fgs, bgs, idx)
+                }
+            }
+            return TerminalSnapshot(
+                cols = cols,
+                rows = rows,
+                cursorX = 0,
+                cursorY = rows - 1,
+                cursorVisible = true,
+                defaultBgArgb = defaultBg,
+                defaultFgArgb = defaultFg,
+                codepoints = cps,
+                fgArgb = fgs,
+                bgArgb = bgs,
+                flags = flgs,
+                remoteScroll = remoteScroll,
+            )
+        }
+
+        // 1. Real Pi 42x30 scrolled-up screen with styled "↓ Jump to latest message · Ctrl+End" pill.
+        val piLines = MutableList(30) { r -> "transcript line $r".padEnd(41, ' ') + "│" }
+        piLines[20] = "─".repeat(41) + "│" // transcript divider with scrollbar (must NOT fool editor divider detector)
+        piLines[23] = " u ↓ Jump to latest message · Ctrl+End   ┃"
+        piLines[24] = ""
+        piLines[25] = "─".repeat(42)
+        piLines[26] = ""
+        piLines[27] = "─".repeat(42)
+        piLines[28] = "~/workspace/rhubarb"
+        piLines[29] = "↑334k ↓244k $0.505 28.5%/1.0M"
+        val piSnap = styledSnapshot(piLines, cols = 42) { r, c, _, _, bgs, idx ->
+            if (r == 23 && c in 2..39) bgs[idx] = pillBg
+        }
+        val piInd = findRemoteScrollIndicator(piSnap, programName = "Pi")
+        assertNotNull("Expected Pi jump indicator", piInd)
+        assertEquals(RemoteScrollIndicator.Kind.Pi, piInd!!.kind)
+        assertEquals(23, piInd.row)
+        assertEquals(5, piInd.col)
+
+        // 2. Casual unstyled mention of "↓ Jump to latest message" mid-transcript -> NO false positive!
+        val piFalseLines = MutableList(30) { r -> "transcript line $r".padEnd(41, ' ') + "│" }
+        piFalseLines[18] = "  we fixed ↓ Jump to latest message bug  │"
+        piFalseLines[25] = "─".repeat(42)
+        piFalseLines[27] = "─".repeat(42)
+        piFalseLines[29] = "↑334k ↓244k $0.505 28.5%/1.0M"
+        val piFalseSnap = styledSnapshot(piFalseLines, cols = 42)
+        assertNull("Unstyled mid-transcript mention must not trigger indicator", findRemoteScrollIndicator(piFalseSnap, programName = "Pi"))
+
+        // 3. Real Antigravity 42x30 scrolled-up screens: "↓ 11 lines" and narrow "↓ 114".
+        for (badge in listOf("↓ 11 lines", "↓ 1 line", "↓ 114")) {
+            val agyLines = MutableList(30) { r -> "  output row $r" }
+            val prefix = "  x86_64.tar.gz (2.58 MB) + .sha".take(42 - badge.length)
+            agyLines[24] = prefix + badge
+            agyLines[25] = ""
+            agyLines[26] = "─".repeat(42)
+            agyLines[27] = "> Accept-edits mode"
+            agyLines[28] = "─".repeat(42)
+            agyLines[29] = "? for shortcuts"
+            val arrowCol = prefix.length
+            val agySnap = styledSnapshot(agyLines, cols = 42) { r, c, _, fgs, _, idx ->
+                if (r == 24 && c == arrowCol) fgs[idx] = blueFg
+            }
+            val agyInd = findRemoteScrollIndicator(agySnap, programName = "Antigravity")
+            assertNotNull("Expected Antigravity indicator for '$badge'", agyInd)
+            assertEquals(RemoteScrollIndicator.Kind.Antigravity, agyInd!!.kind)
+            assertEquals(24, agyInd.row)
+            assertEquals(arrowCol, agyInd.col)
+        }
+
+        // 4. Antigravity autocomplete "↓ 49 more" and Pi token footer "↑334k ↓244k" -> NO false positive!
+        val agyMenuLines = MutableList(30) { "" }
+        agyMenuLines[22] = "                                 ↓ 49 more"
+        agyMenuLines[26] = "─".repeat(42)
+        agyMenuLines[28] = "─".repeat(42)
+        val agyMenuSnap = styledSnapshot(agyMenuLines, cols = 42) { r, c, _, fgs, _, idx ->
+            if (r == 22 && c == 33) fgs[idx] = blueFg
+        }
+        assertNull("Autocomplete '↓ 49 more' must not trigger indicator", findRemoteScrollIndicator(agyMenuSnap, programName = "Antigravity"))
+
+        // 5. Non-remote (local scrollback) snapshot -> always null.
+        val localSnap = styledSnapshot(piLines, cols = 42, remoteScroll = false) { r, c, _, _, bgs, idx ->
+            if (r == 23 && c in 2..39) bgs[idx] = pillBg
+        }
+        assertNull(findRemoteScrollIndicator(localSnap, programName = "Pi"))
+    }
 }

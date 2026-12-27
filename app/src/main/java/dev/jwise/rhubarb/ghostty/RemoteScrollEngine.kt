@@ -108,6 +108,164 @@ internal data class RemoteScrollCommand(
     val row: Int,
 )
 
+/** Live remote scroll status exported by [RemoteScrollViewportState] for UI controls. */
+data class RemoteScrollStatus(
+    val scrolledBack: Boolean = false,
+    val remoteRowsAboveBottom: Int = 0,
+    val scrollCol: Int = 0,
+    val scrollRow: Int = 0,
+    val scrollBottomRow: Int? = null,
+    val preWarming: Boolean = false,
+    val hasInFlightScroll: Boolean = false,
+)
+
+/** Clickable on-screen jump-to-bottom indicator rendered by a fullscreen TUI (Pi, Antigravity). */
+data class RemoteScrollIndicator(
+    /** 0-based column inside the indicator suitable for clicking. */
+    val col: Int,
+    /** 0-based viewport row of the indicator. */
+    val row: Int,
+    /** Detected TUI indicator style. */
+    val kind: Kind,
+) {
+    enum class Kind { Pi, Antigravity }
+}
+
+private val AGY_INDICATOR_REGEX = Regex("""↓\s*\d+(?:\s+lines?(?:\s*·\s*\d+\s+turns?)?)?$""")
+
+/**
+ * Inspects the live [TerminalSnapshot] for a TUI's built-in scroll-to-bottom indicator when
+ * running in remote-scroll / alt-screen mode:
+ * - Pi fullscreen: styled `↓ Jump to latest message · <key>` pill on the bottom row of the scroll view.
+ * - Antigravity fullscreen: right-aligned styled `↓ N lines` / `↓ N` badge above the input divider.
+ */
+fun findRemoteScrollIndicator(
+    snapshot: TerminalSnapshot,
+    programName: String? = null,
+    scrollBottomRow: Int? = null,
+): RemoteScrollIndicator? {
+    if (!snapshot.remoteScroll || snapshot.cols < 12 || snapshot.rows < 6) return null
+    val cols = snapshot.cols
+    val rows = snapshot.rows
+    val cps = snapshot.codepoints
+    if (cps.size < cols * rows) return null
+
+    fun rowString(r: Int): String {
+        val start = r * cols
+        val chars = CharArray(cols)
+        for (c in 0 until cols) {
+            val cp = cps[start + c]
+            chars[c] = if (cp in 32..0xFFFF) cp.toChar() else ' '
+        }
+        return String(chars)
+    }
+
+    fun isHorizontalRuleRow(text: String): Boolean {
+        var ruleChars = 0
+        val lastNonSpace = text.indexOfLast { it != ' ' }
+        if (lastNonSpace < 0) return false
+        // Exclude transcript rules that end with a scrollbar glyph (│/┃).
+        val lastCh = text[lastNonSpace]
+        if (lastCh == '│' || lastCh == '┃') return false
+        for (i in 0 until text.length) {
+            val ch = text[i]
+            if (ch == '─' || ch == '━' || ch == '═' || ch == '╌' || ch == '┄') ruleChars++
+        }
+        return ruleChars >= max(8, (cols * 2) / 3)
+    }
+
+    // Locate the top horizontal divider of the pinned bottom editor chrome (if present).
+    val rowTexts = Array(rows) { r -> rowString(r) }
+    val minDividerRow = rows / 2
+    var bottomMostDivider = -1
+    for (r in (rows - 1) downTo minDividerRow) {
+        if (isHorizontalRuleRow(rowTexts[r])) {
+            bottomMostDivider = r
+            break
+        }
+    }
+    var editorTopDivider = bottomMostDivider
+    if (bottomMostDivider > 0) {
+        // Both Pi and Antigravity frame their input box with two horizontal rules 2..6 rows apart.
+        val upperBound = max(minDividerRow, bottomMostDivider - 7)
+        for (r in (bottomMostDivider - 1) downTo upperBound) {
+            if (isHorizontalRuleRow(rowTexts[r])) {
+                editorTopDivider = r
+                break
+            }
+        }
+    }
+
+    val searchBottom = when {
+        editorTopDivider > 0 -> editorTopDivider - 1
+        scrollBottomRow != null -> scrollBottomRow.coerceIn(0, rows - 1)
+        else -> rows - 1
+    }
+    val searchTop = max(rows / 3, searchBottom - 8)
+    val candidateRows = ArrayList<Int>(10)
+    for (r in searchBottom downTo searchTop) candidateRows += r
+    if (scrollBottomRow != null && scrollBottomRow in 0 until rows && scrollBottomRow !in searchTop..searchBottom) {
+        candidateRows += scrollBottomRow
+    }
+
+    val checkPi = programName == null || programName == "Pi"
+    val checkAgy = programName == null || programName == "Antigravity"
+
+    fun hasPillBackground(cellIndex: Int): Boolean {
+        val flags = snapshot.flags[cellIndex].toInt() and 0xFF
+        return snapshot.bgArgb[cellIndex] != snapshot.defaultBgArgb ||
+            (flags and TerminalSnapshot.CELL_FLAG_INVERSE) != 0
+    }
+
+    fun hasStyledCell(cellIndex: Int): Boolean {
+        val flags = snapshot.flags[cellIndex].toInt() and 0xFF
+        return snapshot.fgArgb[cellIndex] != snapshot.defaultFgArgb ||
+            snapshot.bgArgb[cellIndex] != snapshot.defaultBgArgb ||
+            (flags and TerminalSnapshot.CELL_FLAG_INVERSE) != 0
+    }
+
+    for (r in candidateRows) {
+        val text = rowTexts[r]
+        val rowBase = r * cols
+
+        if (checkPi) {
+            val needle = if (cols < 26) "↓ Jump to" else "↓ Jump to latest"
+            val idx = text.indexOf(needle)
+            if (idx >= 0) {
+                val clickCol = (idx + 2).coerceAtMost(cols - 1)
+                val styledPill = hasPillBackground(rowBase + idx) || hasPillBackground(rowBase + clickCol)
+                val onIndicatorRow = (scrollBottomRow != null && r == scrollBottomRow) ||
+                    (editorTopDivider > 0 && r in (editorTopDivider - 2)..(editorTopDivider - 1))
+                if (styledPill || (programName == "Pi" && onIndicatorRow)) {
+                    return RemoteScrollIndicator(
+                        col = clickCol,
+                        row = r,
+                        kind = RemoteScrollIndicator.Kind.Pi,
+                    )
+                }
+            }
+        }
+
+        if (checkAgy) {
+            val trimmedRight = text.trimEnd { it == ' ' || it == '│' || it == '┃' }
+            val m = AGY_INDICATOR_REGEX.find(trimmedRight)
+            if (m != null) {
+                val arrowCol = m.range.first
+                val rightAligned = arrowCol >= cols / 2 && trimmedRight.length >= cols - 8
+                val styledArrow = hasStyledCell(rowBase + arrowCol)
+                if (rightAligned && styledArrow) {
+                    return RemoteScrollIndicator(
+                        col = arrowCol.coerceIn(0, cols - 1),
+                        row = r,
+                        kind = RemoteScrollIndicator.Kind.Antigravity,
+                    )
+                }
+            }
+        }
+    }
+    return null
+}
+
 /**
  * Pure-Kotlin client-side virtual row tape, automatic scroll-region detector, closed-loop shift
  * stitcher, and predictive lookahead + upfront pre-warm state machine for alt-screen / mouse-reporting
@@ -140,6 +298,18 @@ internal class RemoteScrollViewportState {
     /** Observed virtual row index currently sitting at `scrollTopRow` in the live remote snapshot. */
     var remoteViewportRow: Int = 0
         private set
+
+    /** Deepest (most bottomward) virtual viewport row observed since the screen was anchored. */
+    var highestObservedViewportRow: Int = 0
+        private set
+
+    /** Best known virtual row corresponding to the bottom of the remote TUI document. */
+    val bottomAnchorRow: Int
+        get() = bottomBoundaryRow?.let { max(it, highestObservedViewportRow) } ?: highestObservedViewportRow
+
+    /** True while silent upfront pre-warming is actively probing above bottom. */
+    val isPreWarming: Boolean
+        get() = preWarmPhase == PreWarmPhase.FetchingUp || preWarmPhase == PreWarmPhase.ReturningDown
 
     /** Client-side smooth visual top row in virtual pixels (`visualOffsetPx / cellHeight`). */
     var visualOffsetPx: Float = 0f
@@ -202,6 +372,38 @@ internal class RemoteScrollViewportState {
         return abs(visualOffsetPx - remoteViewportRow * cellHeight) > 0.5f
     }
 
+    /**
+     * True when the user has scrolled above the known bottom of the remote TUI viewport.
+     * Never triggers during background upfront pre-warming or speculative drags on non-scrollable screens.
+     */
+    fun isScrolledBack(cellHeight: Float): Boolean {
+        if (tape.isEmpty() || rows <= 0 || cellHeight <= 0f) return false
+        if (isPreWarming) return false
+        val bottomAnchor = bottomAnchorRow
+        val visualTopRow = visualOffsetPx / cellHeight
+        if (visualTopRow >= bottomAnchor - 0.5f) return false
+        return remoteViewportRow < bottomAnchor || minCachedRow < bottomAnchor
+    }
+
+    /** Snapshot of remote scroll status for UI controls (jump-to-bottom visibility and fallback wheel). */
+    fun status(cellHeight: Float): RemoteScrollStatus {
+        val targetCol = (cols / 2).coerceIn(0, max(cols - 1, 0))
+        val targetRow = if (scrollBottomRow >= scrollTopRow) {
+            ((scrollTopRow + scrollBottomRow) / 2).coerceIn(0, max(rows - 1, 0))
+        } else {
+            (rows / 2).coerceIn(0, max(rows - 1, 0))
+        }
+        return RemoteScrollStatus(
+            scrolledBack = isScrolledBack(cellHeight),
+            remoteRowsAboveBottom = if (isPreWarming) 0 else (bottomAnchorRow - remoteViewportRow).coerceAtLeast(0),
+            scrollCol = targetCol,
+            scrollRow = targetRow,
+            scrollBottomRow = if (scrollRegionDetected) scrollBottomRow else null,
+            preWarming = isPreWarming,
+            hasInFlightScroll = !isPreWarming && (inFlightEstimatedRows != 0 || inFlightCommands > 0),
+        )
+    }
+
     /** Cached row at virtual tape index [vRow], or null if not yet fetched from the remote TUI. */
     fun rowAt(vRow: Int): CachedTerminalRow? = tape[vRow]
 
@@ -226,6 +428,7 @@ internal class RemoteScrollViewportState {
         scrollBottomRow = -1
         scrollRegionDetected = false
         remoteViewportRow = 0
+        highestObservedViewportRow = 0
         visualOffsetPx = 0f
         tape.clear()
         minCachedRow = 0
@@ -249,7 +452,7 @@ internal class RemoteScrollViewportState {
         preWarmStepsRemaining = 0
     }
 
-    /** Called when user types a key or taps jump-to-bottom: snap immediately back to live snapshot. */
+    /** Called when user types a key or cancels scroll: snap immediately back to live snapshot. */
     fun cancelAndSnapToLive(cellHeight: Float) {
         userInteracting = false
         settling = false
@@ -263,9 +466,48 @@ internal class RemoteScrollViewportState {
         topBoundaryRow = null
         bottomBoundaryRow = null
         remoteViewportRow = 0
+        highestObservedViewportRow = 0
         visualOffsetPx = 0f
         tape.clear()
         prevRows?.let { storeViewportIntoTape(it, 0) }
+    }
+
+    /**
+     * Called when jumping the remote TUI back to the live bottom.
+     * - [confirmAtBottom] = false: drops stale pre-jump `prevRows` so the arriving bottom frame
+     *   initializes cleanly at virtual row 0 without computing spurious shifts against scrolled history.
+     * - [confirmAtBottom] = true: re-anchors the already-arrived bottom frame at row 0 and confirms
+     *   `bottomBoundaryRow = 0` so future pre-warming and scrolling start cleanly from bottom.
+     */
+    fun prepareForJumpToBottom(confirmAtBottom: Boolean = false, snapshot: TerminalSnapshot? = null) {
+        userInteracting = false
+        settling = false
+        inFlightEstimatedRows = 0
+        inFlightCommands = 0
+        awaitingFirstResponseSinceMs = Long.MIN_VALUE
+        pendingBoundaryCheckDir = 0
+        consecutiveZeroShiftsInDirection = 0
+        preWarmPhase = PreWarmPhase.Idle
+        preWarmStepsRemaining = 0
+        topBoundaryRow = null
+        bottomBoundaryRow = if (confirmAtBottom) 0 else null
+        remoteViewportRow = 0
+        highestObservedViewportRow = 0
+        visualOffsetPx = 0f
+        tape.clear()
+        if (confirmAtBottom) {
+            if (prevRows == null && snapshot != null && snapshot.remoteScroll && snapshot.cols > 0 && snapshot.rows > 0) {
+                cols = snapshot.cols
+                rows = snapshot.rows
+                scrollTopRow = 0
+                scrollBottomRow = rows - 1
+                scrollRegionDetected = false
+                prevRows = Array(snapshot.rows) { r -> CachedTerminalRow.fromSnapshotRow(snapshot, r) }
+            }
+            prevRows?.let { storeViewportIntoTape(it, 0) }
+        } else {
+            prevRows = null
+        }
     }
 
     /**
@@ -287,6 +529,7 @@ internal class RemoteScrollViewportState {
             scrollBottomRow = rows - 1
             scrollRegionDetected = false
             remoteViewportRow = 0
+            highestObservedViewportRow = 0
             visualOffsetPx = 0f
             tape.clear()
             topBoundaryRow = null
@@ -342,6 +585,9 @@ internal class RemoteScrollViewportState {
             // Valid observed scroll shift!
             val prevRemote = remoteViewportRow
             remoteViewportRow += shift
+            if (!isPreWarming && remoteViewportRow > highestObservedViewportRow) {
+                highestObservedViewportRow = remoteViewportRow
+            }
             storeViewportIntoTape(currRows, remoteViewportRow)
             evictDistantTapeRows()
 
@@ -392,7 +638,7 @@ internal class RemoteScrollViewportState {
                     if (visualOffsetPx < remoteViewportRow * cellHeight) {
                         visualOffsetPx = remoteViewportRow * cellHeight
                     }
-                } else {
+                } else if (findRemoteScrollIndicator(snapshot) == null) {
                     bottomBoundaryRow = remoteViewportRow
                     if (visualOffsetPx > remoteViewportRow * cellHeight) {
                         visualOffsetPx = remoteViewportRow * cellHeight
@@ -476,6 +722,9 @@ internal class RemoteScrollViewportState {
             val tapeAnchor = findTapeMatch(currRows)
             if (tapeAnchor != null) {
                 remoteViewportRow = tapeAnchor
+                if (!isPreWarming && remoteViewportRow > highestObservedViewportRow) {
+                    highestObservedViewportRow = remoteViewportRow
+                }
                 inFlightEstimatedRows = 0
                 inFlightCommands = 0
                 pendingBoundaryCheckDir = 0
@@ -483,6 +732,9 @@ internal class RemoteScrollViewportState {
             } else if ((userInteracting || settling) && abs(inFlightEstimatedRows) >= scrollViewportRows - 2) {
                 // Fast scroll jumped past overlap: anchor to best estimate.
                 remoteViewportRow += inFlightEstimatedRows
+                if (remoteViewportRow > highestObservedViewportRow) {
+                    highestObservedViewportRow = remoteViewportRow
+                }
                 inFlightEstimatedRows = 0
                 inFlightCommands = 0
                 pendingBoundaryCheckDir = 0
@@ -495,6 +747,7 @@ internal class RemoteScrollViewportState {
                 scrollTopRow = 0
                 scrollBottomRow = rows - 1
                 remoteViewportRow = 0
+                highestObservedViewportRow = 0
                 visualOffsetPx = 0f
                 topBoundaryRow = null
                 bottomBoundaryRow = null

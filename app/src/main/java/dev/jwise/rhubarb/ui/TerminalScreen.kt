@@ -86,12 +86,14 @@ private class Bridge(
     val log: (String) -> Unit,
     val tap: () -> Unit,
     val wheel: (lines: Int, col: Int, row: Int) -> Unit,
+    val onScrolledBack: (Boolean) -> Unit = {},
 ) {
     @JavascriptInterface fun onData(s: String) = onInput(s)
     @JavascriptInterface fun onTap() = tap()
     @JavascriptInterface fun onWheel(lines: Int, col: Int, row: Int) = wheel(lines, col, row)
     @JavascriptInterface fun onReady() { ready.complete(Unit) }
     @JavascriptInterface fun onLog(s: String) = log(s)
+    @JavascriptInterface fun onScrolledBack(scrolled: Boolean) = onScrolledBack.invoke(scrolled)
 }
 
 
@@ -131,6 +133,7 @@ fun TerminalScreen(
     // Plain holder (not Compose state): assigning state during composition would loop.
     val jumpToLiveRef = remember { arrayOf<() -> Unit>({}) }
     fun jumpToLive() = jumpToLiveRef[0]()
+    val onLocalInputEditedRef = remember { arrayOf<(String) -> Unit>({}) }
     var zoom by remember { mutableFloatStateOf(1f) }
     var owned by remember { mutableStateOf(false) }
     var paneOwner by remember { mutableStateOf<String?>(null) } // from Rex's size messages
@@ -150,7 +153,14 @@ fun TerminalScreen(
     // the PTY (avoiding Rex's 1-click-per-RPC wheel squashing and per-RTT serialization stalls).
     val wheelCoalescer = remember { dev.jwise.rhubarb.ghostty.RemoteWheelCoalescer() }
     val remoteWheelGen = remember { java.util.concurrent.atomic.AtomicInteger(0) }
+    val remoteJumpGen = remember { java.util.concurrent.atomic.AtomicInteger(0) }
     var scrollToBottomTick by remember { mutableStateOf(0) }
+    var remoteJumpResetTick by remember { mutableStateOf(0) }
+    var remoteReanchorBottomTick by remember { mutableStateOf(0) }
+    var terminalScrolledBack by remember { mutableStateOf(false) }
+    var jumpToBottomPending by remember { mutableStateOf(false) }
+    var jumpToBottomJob by remember { mutableStateOf<Job?>(null) }
+    val remoteScrollStatusRef = remember { arrayOf(dev.jwise.rhubarb.ghostty.RemoteScrollStatus()) }
     fun scheduleWheelDrain() {
         inputs.trySend {
             val batch = wheelCoalescer.takeBatch() ?: return@trySend
@@ -307,6 +317,7 @@ fun TerminalScreen(
         r.data?.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.let { t ->
             val next = if (input.text.isBlank()) t else input.text.trimEnd() + " " + t
             input = androidx.compose.ui.text.input.TextFieldValue(next, androidx.compose.ui.text.TextRange(next.length))
+            onLocalInputEditedRef[0](next)
         }
     }
 
@@ -506,7 +517,98 @@ fun TerminalScreen(
     }
     val activePrompt = claude?.prompt ?: sidecarPrompt
     val agentWorking = activePrompt == null && (claude?.working == true || bl?.top?.state == "working" || sidecarMeta.state == "working")
-    /** Send the message box: paste it, then Enter. Empty: Enter, or Esc to stop the agent while it works. */
+
+    // Sync unsent draft text from Pi/Antigravity's terminal input box into Rhubarb's message box
+    // so users can inspect, edit, or delete text they started typing on their computer, and
+    // override the terminal editor cleanly on send or clear.
+    val draftSyncSupported = useGhostty && dev.jwise.rhubarb.agent.TerminalDraftReader.supports(prog.name)
+    val draftSync = remember(blockId) { dev.jwise.rhubarb.agent.TerminalDraftSyncState() }
+    val currentActivePrompt = androidx.compose.runtime.rememberUpdatedState(activePrompt)
+    var pendingRemoteClearTick by remember { mutableStateOf(0) }
+    onLocalInputEditedRef[0] = { newText ->
+        if (draftSyncSupported) {
+            draftSync.onLocalEdit(newText)
+            if (draftSync.pendingRemoteClear) pendingRemoteClearTick++
+        }
+    }
+    LaunchedEffect(draftSyncSupported, prog.name, blockId) {
+        if (!draftSyncSupported) return@LaunchedEffect
+        var lastCheckedSnap: dev.jwise.rhubarb.ghostty.TerminalSnapshot? = null
+        while (true) {
+            val nowMs = android.os.SystemClock.uptimeMillis()
+            val snap = ghostty.snapshot.value
+            if (snap != null && snap !== lastCheckedSnap && currentActivePrompt.value == null && !draftSync.isSuppressed(nowMs)) {
+                lastCheckedSnap = snap
+                val draft = dev.jwise.rhubarb.agent.TerminalDraftReader.read(snap, prog.name)
+                val updated = draftSync.onRemoteDraft(draft, input.text, nowMs)
+                if (updated != null) {
+                    input = androidx.compose.ui.text.input.TextFieldValue(
+                        updated,
+                        androidx.compose.ui.text.TextRange(updated.length),
+                    )
+                }
+            }
+            delay(200L)
+        }
+    }
+    fun clearRemoteDraftIfPresent(): Boolean {
+        if (!draftSyncSupported || activePrompt != null) return false
+        val liveDraft = dev.jwise.rhubarb.agent.TerminalDraftReader.read(ghostty.snapshot.value, prog.name)
+        val lines = draftSync.remoteLinesToClearForOverride(liveDraft ?: draftSync.lastRemoteDraft)
+        if (lines <= 0) return false
+        val clearSeq = dev.jwise.rhubarb.agent.TerminalDraftSyncState.buildClearEditorSequence(lines)
+        draftSync.onOutgoingOverrideStarted(android.os.SystemClock.uptimeMillis(), suppressMs = 900L)
+        jumpToLive()
+        inputs.trySend {
+            h.write(sessionId, blockId, clearSeq)
+            delay(80)
+            draftSync.onOutgoingOverrideFinished(android.os.SystemClock.uptimeMillis())
+        }
+        return true
+    }
+    LaunchedEffect(pendingRemoteClearTick) {
+        if (pendingRemoteClearTick <= 0 || !draftSyncSupported) return@LaunchedEffect
+        delay(500L)
+        if (input.text.isEmpty() && draftSync.pendingRemoteClear) {
+            clearRemoteDraftIfPresent()
+        }
+    }
+    fun sendWithOverride(text: String, submitSeq: String, useDirectWrite: Boolean = false) {
+        val liveDraft = if (draftSyncSupported) {
+            dev.jwise.rhubarb.agent.TerminalDraftReader.read(ghostty.snapshot.value, prog.name)
+        } else null
+        val linesToClear = if (draftSyncSupported && activePrompt == null) {
+            draftSync.remoteLinesToClearForOverride(liveDraft ?: draftSync.lastRemoteDraft)
+        } else 0
+        val clearSeq = if (linesToClear > 0) {
+            dev.jwise.rhubarb.agent.TerminalDraftSyncState.buildClearEditorSequence(linesToClear)
+        } else null
+        if (draftSyncSupported) {
+            draftSync.onOutgoingOverrideStarted(android.os.SystemClock.uptimeMillis())
+        }
+        jumpToLive()
+        inputs.trySend {
+            if (clearSeq != null) {
+                h.write(sessionId, blockId, clearSeq)
+                delay(80)
+            }
+            if (useDirectWrite) {
+                h.write(sessionId, blockId, text)
+                delay(120)
+            } else {
+                h.control.call("block.event", buildJsonObject {
+                    put("session_id", sessionId); put("block_id", blockId)
+                    put("event", buildJsonObject { put("type", "paste"); put("payload", buildJsonObject { put("text", text) }) })
+                })
+                delay(150)
+            }
+            h.write(sessionId, blockId, submitSeq)
+            if (draftSyncSupported) {
+                draftSync.onOutgoingOverrideFinished(android.os.SystemClock.uptimeMillis())
+            }
+        }
+    }
+    /** Send the message box: clear any synced remote draft, paste, then Enter. Empty: clear pending draft, stop agent, or Enter. */
     fun sendMessage() {
         if (input.text.isNotEmpty()) {
             if (activePrompt != null) {
@@ -514,16 +616,16 @@ fun TerminalScreen(
                 return
             }
             val text = input.text; input = androidx.compose.ui.text.input.TextFieldValue("")
-            pasteText(text)
-            inputs.trySend { delay(150); h.write(sessionId, blockId, "\r") }
+            sendWithOverride(text, "\r")
+        } else if (draftSync.pendingRemoteClear && clearRemoteDraftIfPresent()) {
+            return
         } else if (agentWorking) send("\u001b") else key("\r")
     }
     /** Queue a follow-up message in Pi while it is streaming (Alt+Enter). */
     fun queuePiFollowUp() {
         if (input.text.isEmpty()) return
         val text = input.text; input = androidx.compose.ui.text.input.TextFieldValue("")
-        pasteText(text)
-        inputs.trySend { delay(150); h.write(sessionId, blockId, KeyMods.NEW_LINE) }
+        sendWithOverride(text, KeyMods.NEW_LINE)
         android.widget.Toast.makeText(ctx, "Queued follow-up", android.widget.Toast.LENGTH_SHORT).show()
     }
     fun command(c: String, forceTerminal: Boolean = false) {
@@ -532,13 +634,18 @@ fun TerminalScreen(
             chatChoice = false
             follower?.choice = false
         }
-        jumpToLive()
-        if (agentProfile?.pasteCommands == true) {
-            pasteText(c)
-            inputs.trySend { delay(150); h.write(sessionId, blockId, "\r") }
+        if (draftSyncSupported && activePrompt == null) {
+            input = androidx.compose.ui.text.input.TextFieldValue("")
+            sendWithOverride(c, "\r", useDirectWrite = agentProfile?.pasteCommands != true)
         } else {
-            send(c)
-            inputs.trySend { delay(120); h.write(sessionId, blockId, "\r") }
+            jumpToLive()
+            if (agentProfile?.pasteCommands == true) {
+                pasteText(c)
+                inputs.trySend { delay(150); h.write(sessionId, blockId, "\r") }
+            } else {
+                send(c)
+                inputs.trySend { delay(120); h.write(sessionId, blockId, "\r") }
+            }
         }
         readTick++
         scope.launch {
@@ -567,6 +674,7 @@ fun TerminalScreen(
                 log = { s -> android.util.Log.i("TermJS", s); if (s.startsWith("js error") || s.startsWith("waiting")) jsLog = s },
                 tap = { post { if (!app.settings.tapToType.value.value) Unit else if (compose) runCatching { messageFocus.requestFocus() } else inputView.showKeyboard() } },
                 wheel = { n, c, r -> wheel(n, c, r) },
+                onScrolledBack = { scrolled -> post { if (!useGhostty) terminalScrolledBack = scrolled } },
             ), "Android")
             // Only the xterm.js renderer uses the page; with Ghostty it would sit unsized and log.
             if (!useGhostty) loadUrl("file:///android_asset/term/index.html")
@@ -588,8 +696,173 @@ fun TerminalScreen(
             webView.setBackgroundColor(android.graphics.Color.parseColor("#" + palette.bg))
         } else js("rex.theme($macTheme)")
     }
+    fun cancelRemoteJumpToBottom() {
+        remoteJumpGen.incrementAndGet()
+        jumpToBottomJob?.cancel()
+        jumpToBottomJob = null
+        jumpToBottomPending = false
+    }
+
+    suspend fun awaitSnapshotUpdate(
+        previous: dev.jwise.rhubarb.ghostty.TerminalSnapshot?,
+        timeoutMs: Long,
+        stopWhen: (dev.jwise.rhubarb.ghostty.TerminalSnapshot) -> Boolean = { true },
+    ): Pair<dev.jwise.rhubarb.ghostty.TerminalSnapshot?, Boolean> {
+        val deadline = android.os.SystemClock.uptimeMillis() + timeoutMs
+        var sawChange = false
+        while (android.os.SystemClock.uptimeMillis() < deadline) {
+            val cur = ghostty.snapshot.value
+            if (cur != null && cur !== previous) {
+                sawChange = true
+                if (stopWhen(cur)) return cur to true
+            }
+            delay(20L)
+        }
+        return ghostty.snapshot.value to sawChange
+    }
+
+    suspend fun performRemoteJumpToBottom(
+        gen: Int,
+        progName: String,
+        initialSnapshot: dev.jwise.rhubarb.ghostty.TerminalSnapshot,
+        initialStatus: dev.jwise.rhubarb.ghostty.RemoteScrollStatus,
+        initialIndicator: dev.jwise.rhubarb.ghostty.RemoteScrollIndicator?,
+    ) {
+        suspend fun clickIndicator(ind: dev.jwise.rhubarb.ghostty.RemoteScrollIndicator): Boolean {
+            val bytes = ghostty.encodeRemoteMouseClickBytes(ind.col, ind.row) ?: return false
+            if (remoteJumpGen.get() != gen) return false
+            runCatching { h.write(sessionId, blockId, String(bytes, Charsets.UTF_8)) }
+            return true
+        }
+
+        val isPiTarget = progName == "Pi" || initialIndicator?.kind == dev.jwise.rhubarb.ghostty.RemoteScrollIndicator.Kind.Pi
+        val isAgyTarget = progName == "Antigravity" || initialIndicator?.kind == dev.jwise.rhubarb.ghostty.RemoteScrollIndicator.Kind.Antigravity
+
+        when {
+            isPiTarget -> {
+                val before = ghostty.snapshot.value ?: initialSnapshot
+                // Pi fullscreen binds `tui.altScreen.bottom` to Ctrl+End by default (1-RTT jump + re-enable follow-end).
+                runCatching { h.write(sessionId, blockId, "\u001b[1;5F") }
+                val (afterCtrlEnd, _) = awaitSnapshotUpdate(before, timeoutMs = 300L) { cur ->
+                    dev.jwise.rhubarb.ghostty.findRemoteScrollIndicator(cur, "Pi") == null
+                }
+                if (remoteJumpGen.get() != gen) return
+                // Fallback if the user rebound `tui.altScreen.bottom`: click Pi's scroll-to-end pill directly.
+                val stillInd = afterCtrlEnd?.let { dev.jwise.rhubarb.ghostty.findRemoteScrollIndicator(it, "Pi") }
+                if (stillInd != null && clickIndicator(stillInd)) {
+                    awaitSnapshotUpdate(afterCtrlEnd, timeoutMs = 300L) { cur ->
+                        dev.jwise.rhubarb.ghostty.findRemoteScrollIndicator(cur, "Pi") == null
+                    }
+                }
+            }
+            isAgyTarget -> {
+                var curSnap = ghostty.snapshot.value ?: initialSnapshot
+                var clickedPos: Pair<Int, Int>? = null
+                val firstInd = initialIndicator ?: dev.jwise.rhubarb.ghostty.findRemoteScrollIndicator(
+                    curSnap, "Antigravity", initialStatus.scrollBottomRow,
+                )
+                if (firstInd != null && clickIndicator(firstInd)) {
+                    clickedPos = firstInd.col to firstInd.row
+                    val (afterClick, _) = awaitSnapshotUpdate(curSnap, timeoutMs = 350L) { cur ->
+                        dev.jwise.rhubarb.ghostty.findRemoteScrollIndicator(cur, "Antigravity") == null
+                    }
+                    if (remoteJumpGen.get() != gen) return
+                    curSnap = afterClick ?: curSnap
+                    if (dev.jwise.rhubarb.ghostty.findRemoteScrollIndicator(curSnap, "Antigravity") == null) {
+                        if (remoteJumpGen.get() == gen) remoteReanchorBottomTick++
+                        return
+                    }
+                }
+                // Fallback when badge wasn't visible yet or didn't clear: page down until bottom is reached.
+                for (attempt in 0 until 12) {
+                    if (remoteJumpGen.get() != gen) return
+                    val ind = dev.jwise.rhubarb.ghostty.findRemoteScrollIndicator(curSnap, "Antigravity")
+                    if (ind != null && (ind.col to ind.row) != clickedPos && clickIndicator(ind)) {
+                        clickedPos = ind.col to ind.row
+                        val (afterClick, _) = awaitSnapshotUpdate(curSnap, timeoutMs = 300L) { cur ->
+                            dev.jwise.rhubarb.ghostty.findRemoteScrollIndicator(cur, "Antigravity") == null
+                        }
+                        curSnap = afterClick ?: curSnap
+                        if (dev.jwise.rhubarb.ghostty.findRemoteScrollIndicator(curSnap, "Antigravity") == null) break
+                    }
+                    val before = curSnap
+                    runCatching { h.write(sessionId, blockId, "\u001b[6~") }
+                    val (afterPgDn, changed) = awaitSnapshotUpdate(before, timeoutMs = 180L)
+                    curSnap = afterPgDn ?: curSnap
+                    if (!changed) break
+                    if (firstInd != null && dev.jwise.rhubarb.ghostty.findRemoteScrollIndicator(curSnap, "Antigravity") == null) {
+                        break
+                    }
+                }
+            }
+            else -> {
+                // Generic alt-screen / mouse-reporting TUI: send bounded wheel-down bursts inside the scroll region.
+                var remaining = maxOf(initialStatus.remoteRowsAboveBottom, initialSnapshot.rows).coerceIn(24, 256)
+                var curSnap = ghostty.snapshot.value ?: initialSnapshot
+                for (attempt in 0 until 4) {
+                    if (remoteJumpGen.get() != gen || remaining <= 0) break
+                    val step = remaining.coerceAtMost(64)
+                    remaining -= step
+                    val bytes = ghostty.encodeRemoteScrollBytes(step, initialStatus.scrollCol, initialStatus.scrollRow)
+                        ?: break
+                    if (remoteJumpGen.get() != gen) return
+                    val before = curSnap
+                    runCatching { h.write(sessionId, blockId, String(bytes, Charsets.UTF_8)) }
+                    val (afterWheel, changed) = awaitSnapshotUpdate(before, timeoutMs = 160L)
+                    curSnap = afterWheel ?: curSnap
+                    if (!changed) break
+                }
+            }
+        }
+        if (remoteJumpGen.get() == gen) {
+            remoteReanchorBottomTick++
+        }
+    }
+
+    /** Explicit tap on the Jump-to-bottom button: scrolls both local scrollback and remote alt-screen TUIs to bottom. */
+    fun jumpToBottom() {
+        cancelRemoteWheel()
+        cancelRemoteJumpToBottom()
+        if (!useGhostty) {
+            scrollToBottomTick++
+            js("rex.scrollToBottom()")
+            terminalScrolledBack = false
+            return
+        }
+        val snap = ghostty.snapshot.value
+        if (snap == null || !snap.remoteScroll) {
+            scrollToBottomTick++
+            ghostty.scrollToBottom()
+            return
+        }
+        val status = remoteScrollStatusRef[0]
+        val indicator = dev.jwise.rhubarb.ghostty.findRemoteScrollIndicator(snap, prog.name, status.scrollBottomRow)
+        if (status.remoteRowsAboveBottom <= 0 && !status.hasInFlightScroll && indicator == null) {
+            // Only scrolled inside client-side pre-warm cache; remote viewport is already at bottom.
+            remoteReanchorBottomTick++
+            return
+        }
+        remoteJumpResetTick++
+        ghostty.scrollToBottom()
+        val gen = remoteJumpGen.incrementAndGet()
+        jumpToBottomPending = true
+        jumpToBottomJob = scope.launch {
+            try {
+                performRemoteJumpToBottom(gen, prog.name, snap, status, indicator)
+            } finally {
+                if (remoteJumpGen.get() == gen) {
+                    jumpToBottomPending = false
+                    jumpToBottomJob = null
+                }
+            }
+        }
+    }
+
+    // Called on keystrokes/paste/commands: cancels active fling and returns local scrollback to live
+    // without injecting synthetic jump keys into alt-screen TUIs.
     jumpToLiveRef[0] = {
         cancelRemoteWheel()
+        cancelRemoteJumpToBottom()
         scrollToBottomTick++
         if (useGhostty) ghostty.scrollToBottom() else js("rex.scrollToBottom()")
     }
@@ -626,6 +899,7 @@ fun TerminalScreen(
         stream.start()
         onDispose {
             cancelRemoteWheel()
+            cancelRemoteJumpToBottom()
             job.cancel(); stream.stop(); ghostty.close()
             if (app.visibleBlockId == blockId) app.visibleBlockId = null
             if (owned) app.scope.launch { release(h, sessionId, blockId) }
@@ -765,7 +1039,13 @@ fun TerminalScreen(
                         onRemoteWheel = ::wheel,
                         onCancelRemoteWheel = ::cancelRemoteWheel,
                         enableRemotePreWarm = isPi && owned,
+                        programName = prog.name,
                         scrollToBottomTick = scrollToBottomTick,
+                        remoteJumpResetTick = remoteJumpResetTick,
+                        remoteReanchorBottomTick = remoteReanchorBottomTick,
+                        onScrolledBackChange = { terminalScrolledBack = it },
+                        onRemoteScrollStatus = { remoteScrollStatusRef[0] = it },
+                        onUserTouchDown = ::cancelRemoteJumpToBottom,
                         onCanvasGrid = { canvasGrid = it },
                         onDownload = { p -> downloadPath = p; downloading = true },
                     )
@@ -780,17 +1060,14 @@ fun TerminalScreen(
                     UploadPill(p, Modifier.align(Alignment.BottomStart).padding(12.dp),
                         onCancel = { uploadJob?.cancel(); upload = null })
                 }
-                val scrolledBack by remember(ghostty) {
-                    ghostty.snapshot.map { it?.viewportAtBottom == false }.distinctUntilChanged()
-                }.collectAsState(initial = false)
                 androidx.compose.animation.AnimatedVisibility(
-                    visible = useGhostty && scrolledBack && !showChat,
+                    visible = terminalScrolledBack && !jumpToBottomPending && !showChat,
                     enter = androidx.compose.animation.scaleIn(MaterialTheme.motionScheme.fastSpatialSpec()) + androidx.compose.animation.fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()),
                     exit = androidx.compose.animation.scaleOut(MaterialTheme.motionScheme.fastSpatialSpec()) + androidx.compose.animation.fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
                     modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
                 ) {
-                    androidx.compose.material3.SmallFloatingActionButton(onClick = { jumpToLive() }) {
-                        Icon(Sym.ArrowDownward, "Jump to latest")
+                    androidx.compose.material3.SmallFloatingActionButton(onClick = { jumpToBottom() }) {
+                        Icon(Sym.ArrowDownward, "Jump to bottom")
                     }
                 }
             }
@@ -834,7 +1111,7 @@ fun TerminalScreen(
                 var attachMenu by remember { mutableStateOf(false) }
                 val stop = input.text.isEmpty() && agentWorking
                 androidx.compose.material3.TextField(
-                    value = input, onValueChange = { input = it },
+                    value = input, onValueChange = { input = it; onLocalInputEditedRef[0](it.text) },
                     modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 8.dp)
                         .focusRequester(messageFocus),
                     placeholder = { Text(when { prog.agent -> "Message ${prog.name}"; else -> "Type a command" }) },
@@ -981,6 +1258,7 @@ fun TerminalScreen(
             onPrefillCommand = { text ->
                 compose = true
                 input = androidx.compose.ui.text.input.TextFieldValue(text, androidx.compose.ui.text.TextRange(text.length))
+                onLocalInputEditedRef[0](text)
                 scope.launch {
                     delay(120)
                     runCatching { messageFocus.requestFocus() }

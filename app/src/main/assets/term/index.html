@@ -70,7 +70,18 @@
     requestAnimationFrame(applyScale);
   }
   let lastKey = '';
-  term.onRender(function () { applyScale(); });
+  let lastScrolledBack = false;
+  function reportScrollState() {
+    if (!opened) return;
+    const buf = term.buffer.active;
+    const scrolled = buf.type === 'normal' && buf.baseY > 0 && buf.viewportY < buf.baseY;
+    if (scrolled !== lastScrolledBack) {
+      lastScrolledBack = scrolled;
+      bridge.onScrolledBack && bridge.onScrolledBack(scrolled);
+    }
+  }
+  term.onScroll(reportScrollState);
+  term.onRender(function () { applyScale(); reportScrollState(); });
   function applyScale() {
     const el = document.getElementById('term');
     const scr = el.querySelector('.xterm-screen');
@@ -133,6 +144,7 @@
     scrollToBottom: function () {
       term.scrollToBottom();
       const s = document.getElementById('scroller'); s.scrollTop = s.scrollHeight;
+      reportScrollState();
     },
   };
   // ---- touch: tap opens the keyboard; vertical drag scrolls ------------------------------

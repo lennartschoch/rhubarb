@@ -173,6 +173,43 @@ class GhosttyTerminal(private val scope: CoroutineScope) {
     }
 
     /**
+     * Encode a left-button mouse click (press + release) at cell ([col], [row]) using Ghostty's
+     * active mouse protocol (SGR 1006, X10, etc.). Returns null if mouse reporting is inactive.
+     */
+    suspend fun encodeRemoteMouseClickBytes(col: Int, row: Int): ByteArray? {
+        if (!available || closed) return null
+        return withContext(dispatcher) {
+            ensure()
+            if (handle == 0L || closed) return@withContext null
+            val px = (col.coerceIn(0, (cols - 1).coerceAtLeast(0)) * cellW + cellW / 2).toFloat()
+            val py = (row.coerceIn(0, (rows - 1).coerceAtLeast(0)) * cellH + cellH / 2).toFloat()
+            val press = bridge.nativeEncodeMouse(
+                handle,
+                TerminalMouseAction.Press,
+                TerminalMouseButton.Left,
+                0,
+                px,
+                py,
+                false,
+                false,
+            )
+            val release = bridge.nativeEncodeMouse(
+                handle,
+                TerminalMouseAction.Release,
+                TerminalMouseButton.Left,
+                0,
+                px,
+                py,
+                false,
+                false,
+            )
+            if (press == null || press.isEmpty()) return@withContext null
+            if (release == null || release.isEmpty()) return@withContext press
+            press + release
+        }
+    }
+
+    /**
      * Scroll by [delta] lines (negative = back in history) at pixel ([x], [y]). Full-screen and
      * mouse-reporting programs get wheel events, returned here to send to the Mac; otherwise the
      * local scrollback moves and this returns null.
@@ -232,7 +269,13 @@ class GhosttyTerminal(private val scope: CoroutineScope) {
         snapshotJob = null
         val raw = bridge.nativeSnapshot(handle)
         val images = TerminalSnapshot.parseImages(bridge.nativeSnapshotImages(handle))
-        _snapshot.value = TerminalSnapshot.fromByteBuffer(raw, images)
+        val snap = TerminalSnapshot.fromByteBuffer(raw, images)
+        if (snap.cols > 0 && snap.rows > 0 && (snap.cols != cols || snap.rows != rows)) {
+            cols = snap.cols
+            rows = snap.rows
+            bridge.nativeSetMouseEncodingSize(handle, cols * cellW, rows * cellH, cellW, cellH, 0, 0, 0, 0)
+        }
+        _snapshot.value = snap
         lastPublishNs = System.nanoTime()
     }
 
